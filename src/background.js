@@ -14,7 +14,8 @@
 //   4. Automatic cleaning must be switched on (otherwise it is only a preview).
 // A "site" is the registrable domain (see shared/psl.js).
 
-import { loadPsl, siteOfHost, siteOfUrl, siteOfInput } from "./shared/psl.js";
+import { loadPsl, siteOfHost, siteOfUrl, siteOfInput, normalizeHost } from "./shared/psl.js";
+import { planImport, CAD_MAX_ITEMS } from "./shared/cad.js";
 import {
   ORIGINS, DEFAULTS, GRACE_MIN, GRACE_MAX, STARTUP_DELAY_MS, RESTORE_MS, RESTORE_MAX_BYTES,
   RESTORE_MAX_ENTRIES, LOG_MAX, STORES_MAX, VISITED_MAX, KEEP_ALWAYS, KEEP_SESSION,
@@ -561,6 +562,46 @@ async function setKeep(patch) {
   await paintAll({ ...r, keep });
 }
 
+/**
+ * Every host name and site this Firefox has cookies or tabs for right now, and
+ * the sites on the keep list: what a Cookie AutoDelete pattern is matched
+ * against when its list is imported.
+ */
+async function knownHosts(r) {
+  const hosts = new Set([...Object.keys(r.keep), ...r.inUse]);
+  for (const tab of r.tabs) {
+    try {
+      const u = new URL(tab.url);
+      if (u.protocol === "http:" || u.protocol === "https:") hosts.add(normalizeHost(u.hostname));
+    } catch {
+      // not an address
+    }
+  }
+  if (r.access) {
+    for (const [site, list] of await cookiesBySite()) {
+      hosts.add(site);
+      for (const c of list) hosts.add(normalizeHost(c.domain));
+    }
+  }
+  hosts.delete("");
+  return [...hosts];
+}
+
+/** Put the sites of a confirmed import on the keep list. Only adds: a site already there keeps its level. */
+async function applyImport(sites) {
+  const r = await recompute();
+  const patch = {};
+  for (const [name, level] of Object.entries(sites || {})) {
+    const site = siteOfHost(name);
+    if (!site || site !== normalizeHost(name) || r.keep[site]) continue;
+    if (level !== KEEP_ALWAYS && level !== KEEP_SESSION) continue;
+    patch[site] = level;
+  }
+  const added = Object.keys(patch).sort();
+  if (added.length) await setKeep(patch);
+  return { ok: true, added };
+}
+
 async function setEnabled(value) {
   const got = await local.get("settings");
   const settings = withDefaults(got.settings);
@@ -589,6 +630,15 @@ async function handle(msg) {
       await setKeep({ [site]: msg.level === KEEP_SESSION ? KEEP_SESSION : KEEP_ALWAYS });
       return { ok: true, site };
     }
+    case "import:plan": {
+      // What importing Cookie AutoDelete's list would do. Changes nothing.
+      const r = await recompute();
+      const items = (Array.isArray(msg.items) ? msg.items : []).slice(0, CAD_MAX_ITEMS).filter((i) => i && typeof i.text === "string");
+      const plan = planImport(items, { siteOf: siteOfHost, hosts: await knownHosts(r), keep: r.keep });
+      return { ok: true, plan };
+    }
+    case "import:apply":
+      return applyImport(msg.sites);
     case "settings:set": {
       const got = await local.get("settings");
       const settings = withDefaults(got.settings);

@@ -3,7 +3,9 @@ import { renderMoreAddons } from "../shared/more-addons.js";
 import { GRACE_CHOICES, graceLabel, KEEP_ALWAYS, KEEP_SESSION } from "../shared/config.js";
 import {
   $, el, send, cookieCount, siteCount, until, debounce, logItem, requestAccess, cleanedText, restoredText, RESTORE_MINUTES,
+  keepLabel,
 } from "../shared/util.js";
+import { readCadExport, CAD_MAX_BYTES } from "../shared/cad.js";
 
 const ROWS = 100;
 let state = null;
@@ -110,6 +112,7 @@ function openSetup() {
 }
 
 function closeSetup() {
+  if (importFrom === "setup") closeImport();
   $("#setup").hidden = true;
   if (location.hash === "#setup") history.replaceState(null, "", location.pathname);
   drawStatus();
@@ -240,6 +243,177 @@ function drawSites() {
     : "Nothing to clean: every site with cookies is open or kept.";
 }
 
+// ------------------------------------------------------------ import from Cookie AutoDelete
+// The file is read here, the background says what importing it would do, and
+// nothing is changed until the user has seen that and clicked Add.
+
+let importPlan = null;   // { file, plan } while a preview is showing
+let importFrom = "sites"; // where the panel shows: "sites" or "setup"
+
+const HOW_TO_EXPORT = "In Cookie AutoDelete's settings, open List of Expressions and click Export Expressions. "
+  + "The file it saves is called CAD_Expressions_ followed by a date.";
+const READ_ERRORS = {
+  json: `This file is not a Cookie AutoDelete keep list. ${HOW_TO_EXPORT}`,
+  shape: `This file is not a Cookie AutoDelete keep list. ${HOW_TO_EXPORT}`,
+  settings: "This is Cookie AutoDelete's settings file, which has no sites in it. Its keep list is saved separately: "
+    + "in its settings, open List of Expressions and click Export Expressions. That file is called CAD_Expressions_ followed by a date.",
+  empty: "This Cookie AutoDelete keep list is empty: there are no sites in it.",
+  big: `This file is too large to be a Cookie AutoDelete keep list. ${HOW_TO_EXPORT}`,
+  read: "Firefox could not read this file. Nothing was changed.",
+  failed: "Something went wrong while reading the list. Nothing was changed.",
+};
+const WHY = {
+  private: "from its list for private windows, where Dustpan does not run",
+  none: "Cookie AutoDelete kept none of this site's cookies",
+  file: "a local file, not a website",
+  nomatch: "a pattern that matches none of the sites in this Firefox right now",
+  unsupported: "an IPv6 address range, which Dustpan can not read",
+  invalid: "not an address Dustpan can read",
+};
+
+function openImport(from) {
+  importFrom = from;
+  const input = $("#importFile");
+  input.value = "";
+  input.click();
+}
+
+function closeImport() {
+  importPlan = null;
+  $("#importBox").hidden = true;
+}
+
+function showImportBox() {
+  const box = $("#importBox");
+  (importFrom === "setup" ? $("#importSlotSetup") : $("#importSlotSites")).append(box);
+  box.hidden = false;
+  box.scrollIntoView({ block: "nearest" });
+}
+
+/** The panel with a message only, and a Close button. */
+function importMessage(head, text) {
+  importPlan = null;
+  $("#importHead").textContent = head;
+  $("#importText").textContent = text;
+  $("#importLists").replaceChildren();
+  $("#importNotes").replaceChildren();
+  $("#importYes").hidden = true;
+  $("#importNo").textContent = "Close";
+  showImportBox();
+}
+
+function importGroup(name, title, items, body) {
+  return el("details", { class: "import-group", dataset: { group: name } },
+    el("summary", {}, `${title} (${items.length})`), body);
+}
+
+function siteTags(sites) {
+  return el("div", { class: "tags" }, ...sites.map((s) => el("span", { class: "tag" }, s)));
+}
+
+function andMore(list, max = 5) {
+  if (list.length <= max) return list.join(", ");
+  return `${list.slice(0, max).join(", ")} and ${list.length - max} more`;
+}
+
+function drawPlan(file, plan) {
+  const always = plan.add.filter((a) => a.level === KEEP_ALWAYS).map((a) => a.site);
+  const session = plan.add.filter((a) => a.level === KEEP_SESSION).map((a) => a.site);
+  $("#importHead").textContent = `From ${file}`;
+  let text;
+  if (plan.add.length) {
+    const parts = [];
+    if (always.length) parts.push(`${siteCount(always.length)} kept always (from its whitelist)`);
+    if (session.length) parts.push(`${siteCount(session.length)} kept until Firefox closes (from its greylist)`);
+    text = `${siteCount(plan.add.length)} will be added to your keep list: ${parts.join(" and ")}. Nothing is changed until you click Add.`;
+  } else if (plan.already.length) {
+    text = "Nothing new to add: every site in this list is on your keep list already.";
+  } else {
+    text = "Nothing to add: none of the entries in this list is a website Dustpan can keep.";
+  }
+  $("#importText").textContent = text;
+
+  const groups = [];
+  if (always.length) groups.push(importGroup("always", "Kept always", always, siteTags(always)));
+  if (session.length) groups.push(importGroup("session", "Kept until Firefox closes", session, siteTags(session)));
+  if (plan.already.length) {
+    groups.push(importGroup("already", "Already on your keep list, left as they are", plan.already,
+      el("ul", {}, ...plan.already.map((a) => {
+        const label = keepLabel(a.level); // "Kept always", "Kept until Firefox closes"
+        return el("li", {}, `${a.site}: ${label[0].toLowerCase()}${label.slice(1)}`);
+      }))));
+  }
+  if (plan.patterns.length) {
+    groups.push(importGroup("patterns", "Found by a pattern", plan.patterns,
+      el("ul", {}, ...plan.patterns.map((p) => el("li", {}, el("code", {}, p.text), ` matches ${andMore(p.sites, 8)}`)))));
+  }
+  if (plan.skipped.length) {
+    groups.push(importGroup("skipped", "Not imported", plan.skipped,
+      el("ul", {}, ...plan.skipped.map((s) => el("li", {}, el("code", {}, s.text), `: ${WHY[s.why] || WHY.invalid}`)))));
+  }
+  $("#importLists").replaceChildren(...groups);
+
+  const notes = [];
+  if (plan.add.length && plan.wider) {
+    notes.push("Dustpan keeps whole sites. An entry for mail.example.com, or for example.com alone, keeps everything under example.com.");
+  }
+  if (plan.patterns.length) {
+    notes.push("A pattern becomes the sites it matches now, among those this Firefox has cookies or tabs for. A site that matches it later is not kept by itself: add it when you meet it.");
+  }
+  if (plan.partial.length) {
+    notes.push(`Cookie AutoDelete kept only some of the cookies of ${andMore(plan.partial)}. Dustpan keeps all of a site's cookies.`);
+  }
+  if (plan.containers) {
+    notes.push("Dustpan's keep list holds in every container, so the sites from Cookie AutoDelete's container lists are kept everywhere.");
+  }
+  if (session.length) {
+    notes.push("Kept until Firefox closes: the site stays signed in while Firefox is open and is cleaned about a minute after the next start, like a greylisted site in Cookie AutoDelete.");
+  }
+  $("#importNotes").replaceChildren(...notes.map((n) => el("li", {}, n)));
+
+  const yes = $("#importYes");
+  yes.hidden = !plan.add.length;
+  yes.textContent = `Add ${siteCount(plan.add.length)} to the keep list`;
+  $("#importNo").textContent = plan.add.length ? "Cancel" : "Close";
+  showImportBox();
+}
+
+async function importFile(file) {
+  const head = `Not imported: ${file.name}`;
+  if (file.size > CAD_MAX_BYTES) return importMessage(head, READ_ERRORS.big);
+  let text;
+  try {
+    text = await file.text();
+  } catch {
+    return importMessage(head, READ_ERRORS.read);
+  }
+  const got = readCadExport(text);
+  if (!got.ok) return importMessage(head, READ_ERRORS[got.reason] || READ_ERRORS.shape);
+  let res = null;
+  try {
+    res = await send("import:plan", { items: got.items });
+  } catch {
+    res = null;
+  }
+  if (!res || !res.ok) return importMessage(head, READ_ERRORS.failed);
+  importPlan = { file: file.name, plan: res.plan };
+  drawPlan(file.name, res.plan);
+}
+
+async function applyImport() {
+  if (!importPlan) return;
+  const { file, plan } = importPlan;
+  const res = await send("import:apply", { sites: Object.fromEntries(plan.add.map((a) => [a.site, a.level])) });
+  const added = (res && res.added) || [];
+  // While the setup is open its ticks decide the keep list when it is finished: tick what was added.
+  if (!$("#setup").hidden) for (const site of added) picks.set(site, true);
+  const where = importFrom === "setup" ? " They are ticked in the list below." : " The Kept filter below shows them.";
+  importMessage(`Imported from ${file}`, added.length
+    ? `Added ${siteCount(added.length)} to your keep list.${where}`
+    : "Nothing was added: those sites are on your keep list already.");
+  await refresh();
+}
+
 // ------------------------------------------------------------ activity / settings
 
 function drawLog() {
@@ -338,6 +512,15 @@ $("#addForm").addEventListener("submit", async (e) => {
   }
   refresh();
 });
+
+$("#importBtn").addEventListener("click", () => openImport("sites"));
+$("#setupImport").addEventListener("click", () => openImport("setup"));
+$("#importFile").addEventListener("change", () => {
+  const file = $("#importFile").files[0];
+  if (file) importFile(file);
+});
+$("#importYes").addEventListener("click", applyImport);
+$("#importNo").addEventListener("click", closeImport);
 
 for (const chip of document.querySelectorAll(".chip")) {
   chip.addEventListener("click", () => {

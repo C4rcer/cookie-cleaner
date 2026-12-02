@@ -1,0 +1,19 @@
+{
+  "settings": [
+    {
+      "name": "activeMode",
+      "value": true,
+      "id": 1
+    },
+    {
+      "name": "delayBeforeClean",
+      "value": 15,
+      "id": 2
+    },
+    {
+      "name": "enableGreyListCleanup",
+      "value": true,
+      "id": 3
+    }
+  ]
+}

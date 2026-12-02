@@ -2,7 +2,7 @@
 
   python -m pip install selenium pillow      (once, ideally in a venv)
   python tools/release.py build
-  python tests/e2e_firefox.py [main] [fpi] [suspend] [access] [restart] [private] [control]
+  python tests/e2e_firefox.py [main] [fpi] [suspend] [access] [restart] [private] [control] [import]
 
 Installs the built zip (extracted, by path) as a temporary add-on in throwaway
 profiles and visits pages served by tests/server.py under made-up host names
@@ -21,6 +21,8 @@ Sessions (all run when none is named):
   restart  the add-on is stopped and started again the way a browser restart
            does it: keep until Firefox closes, tabs that were open at the end
   private  a private window next to a normal one
+  import   a keep list exported from Cookie AutoDelete, imported in the setup
+           and in the dashboard
   control  the same add-on with the suffix list swapped for a guess based on
            dots: the grouping checks of "main" then fail, which proves they
            test the real thing
@@ -35,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
+from selenium.webdriver.common.by import By  # noqa: E402
 from harness import ADDON_ID, EXT, Fx, check, latest_zip, results, wait  # noqa: E402
 
 PORT = 8975
@@ -50,6 +53,7 @@ HOSTS = [
     "www.manual.test", "www.session.test", "www.nav-a.test", "www.nav-b.test", "www.off.test", "www.defer.test",
     "www.real.test", "www.priv.test", "www.privonly.test", "www.one.test", "www.two.test", "www.three.test",
     "www.four.test", "www.five.test", "www.six.test", "www.seven.test",
+    "www.cadglob1.test", "www.cadglob2.test", "www.cadrx.test", "www.cadnot.test", "www.cadlate.test",
 ]
 
 
@@ -940,8 +944,167 @@ def session_control(unpacked):
         shutil.rmtree(broken, ignore_errors=True)
 
 
+# ================================================================= import
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+CAD_FILE = FIXTURES / "CAD_Expressions_2026-12-02_12.40.07.json"
+CAD_SETTINGS = FIXTURES / "CAD_CoreSettings_2026-12-02_12.40.11.json"
+
+
+def choose(fx, button, path):
+    """Click an import button and pick a file. The native file chooser can not be driven from a
+    test, so its opening is recorded instead, and the file goes into the same input."""
+    fx.xjs("""const i = document.getElementById('importFile');
+              const page = i.wrappedJSObject || i;
+              page.click = () => { i.dataset.asked = '1'; };
+              delete i.dataset.asked;""")
+    fx.click(button)
+    asked = fx.xjs("return document.getElementById('importFile').dataset.asked === '1';")
+    fx.d.find_element(By.CSS_SELECTOR, "#importFile").send_keys(str(path))
+    return asked
+
+
+def import_groups(fx):
+    """{group: [texts]} of the import preview: site tags or list lines."""
+    return fx.xjs("""const out = {};
+      for (const g of document.querySelectorAll('#importLists details')) {
+        out[g.dataset.group] = [...g.querySelectorAll('.tag, li')].map((e) => e.textContent.trim());
+      }
+      return out;""")
+
+
+def session_import(unpacked):
+    """Moving from Cookie AutoDelete: its exported keep list, imported in the setup and in the dashboard."""
+    fx = start(unpacked)
+    tmp = Path(tempfile.mkdtemp(prefix="dustpan-cad-"))
+    try:
+        added = {"alice.github.io": "session", "cadbox.test": "always", "cadcomma1.test": "always", "cadcomma2.test": "always",
+                 "cadglob1.test": "always", "cadglob2.test": "always", "cadpart.test": "always", "cadrx.test": "always",
+                 "example.co.uk": "always", "example.com": "always"}
+        # Cookies for the list's patterns to be matched against, and a site that is in no list.
+        tabs = [fx.open(u(h)) for h in ("www.cadglob1.test", "www.cadglob2.test", "www.cadrx.test", "www.cadnot.test", "mail.example.com")]
+        fx.close(*tabs)
+        fx.keep_set("cadkept.test", "session")
+        before = {"cadkept.test": "session"}
+
+        # ---- in the setup
+        fx.open_app("#setup")
+        fx.click("#toStep2")
+        check("setup: step 2 offers the import to people coming from Cookie AutoDelete",
+              fx.shown("#setupImport") and fx.xtext(".import-hint").startswith("Coming from Cookie AutoDelete?"), fx.xtext(".import-hint"))
+        asked = choose(fx, "#setupImport", CAD_SETTINGS)
+        check("the button opens a file chooser", asked is True)
+        check("Cookie AutoDelete's settings file is recognised, and the right file is named",
+              wait(lambda: fx.shown("#importSlotSetup #importBox"), 4) and "settings file, which has no sites in it" in fx.xtext("#importText")
+              and "List of Expressions" in fx.xtext("#importText") and "CAD_Expressions_" in fx.xtext("#importText")
+              and not fx.shown("#importYes") and fx.xtext("#importNo") == "Close" and fx.keep() == before, fx.xtext("#importText"))
+        fx.click("#importNo")
+        choose(fx, "#setupImport", CAD_FILE)
+        check("a real export: the preview shows inside the setup, with what it will do",
+              wait(lambda: fx.shown("#importSlotSetup #importYes"), 4)
+              and fx.xtext("#importHead") == f"From {CAD_FILE.name}"
+              and fx.xtext("#importText") == "10 sites will be added to your keep list: 9 sites kept always (from its whitelist) and 1 site kept "
+                                             "until Firefox closes (from its greylist). Nothing is changed until you click Add."
+              and fx.xtext("#importYes") == "Add 10 sites to the keep list", (fx.xtext("#importText"), fx.xtext("#importYes")))
+        groups = import_groups(fx)
+        check("preview: the sites by level", groups.get("always") == sorted(s for s, lv in added.items() if lv == "always")
+              and groups.get("session") == ["alice.github.io"], groups)
+        check("preview: a site already kept is left as it is", groups.get("already") == ["cadkept.test: kept until Firefox closes"], groups.get("already"))
+        check("preview: what each pattern matched among the sites with cookies",
+              groups.get("patterns") == ["*cadglob* matches cadglob1.test, cadglob2.test", "/cadrx\\.test$/ matches cadrx.test"], groups.get("patterns"))
+        skipped = groups.get("skipped") or []
+        check("preview: what is left out, and why", sorted(skipped) == sorted([
+            "*.cadnone.test: Cookie AutoDelete kept none of this site's cookies",
+            "fe80::/10: an IPv6 address range, which Dustpan can not read",
+            "file:///C:/Users/someone/notes.html: a local file, not a website",
+            "nomatch-*.test: a pattern that matches none of the sites in this Firefox right now",
+            "*.cadpriv.test: from its list for private windows, where Dustpan does not run"]), skipped)
+        notes = fx.xtexts("#importNotes li")
+        check("preview: notes on whole sites, patterns, kept cookies, containers and the greylist",
+              len(notes) == 5 and notes[0].startswith("Dustpan keeps whole sites.") and "matches it later is not kept by itself" in notes[1]
+              and notes[2] == "Cookie AutoDelete kept only some of the cookies of cadpart.test. Dustpan keeps all of a site's cookies."
+              and "every container" in notes[3] and notes[4].startswith("Kept until Firefox closes:"), notes)
+        check("preview: the special _Default entries are not shown as sites", "_Default" not in fx.xtext("#importBox"))
+        check("preview: nothing is changed yet", fx.keep() == before, fx.keep())
+        fx.click("#importNo")
+        check("Cancel closes it and changes nothing", not fx.shown("#importBox") and fx.keep() == before)
+        choose(fx, "#setupImport", CAD_FILE)
+        wait(lambda: fx.shown("#importYes"), 4)
+        fx.click("#importYes")
+        check("Add puts the sites on the keep list with their level, and leaves the one already there alone",
+              wait(lambda: fx.keep() == {**added, **before}, 4), fx.keep())
+        check("the setup says so, and the sites are ticked in it", wait(lambda: fx.xtext("#importText") ==
+              "Added 10 sites to your keep list. They are ticked in the list below.", 3)
+              and fx.xjs("return [...document.querySelectorAll('#step2 li')].filter((li) => li.querySelector('input').checked).map((li) => li.dataset.site).sort();")
+              == sorted({**added, **before}) and "keeping 11 sites" in fx.xtext("#setupFinish"), (fx.xtext("#importText"), fx.xtext("#setupFinish")))
+        check("a site with cookies that is in no list stays unticked",
+              fx.xjs("const li = document.querySelector('#step2 li[data-site=\"cadnot.test\"]'); return !!li && !li.querySelector('input').checked;"))
+        fx.click("#setupFinish")
+        check("finishing the setup keeps the imported sites, at their levels", wait(lambda: fx.settings().get("enabled") is True, 4)
+              and fx.keep() == {**added, **before}, fx.keep())
+
+        # ---- the keep list works: the imported sites stay, the other one goes
+        ts = [fx.open(u(h)) for h in ("www.cadrx.test", "www.cadnot.test", "alice.github.io", "shop.example.co.uk", "www.cadglob2.test")]
+        fx.close(*ts)
+        check("a site in no list is cleaned after its tab closes", gone(fx, "cadnot.test"))
+        settle(fx, 1)
+        check("the sites from the list keep their cookies, a pattern's and the greylisted one's too",
+              all(len(fx.names(h)) == 3 for h in ("cadrx.test", "alice.github.io", "example.co.uk", "cadglob2.test")),
+              {h: fx.names(h) for h in ("cadrx.test", "alice.github.io", "example.co.uk", "cadglob2.test")})
+
+        # ---- a site that is waiting to be cleaned stops waiting when an import keeps it
+        fx.grace(30)
+        t = fx.open(u("www.cadlate.test"))
+        fx.close(t)
+        check("a site waits to be cleaned", wait(lambda: "cadlate.test" in fx.pending(), 3), fx.pending())
+        late = tmp / "CAD_Expressions_late.json"
+        late.write_text(json.dumps({"default": [{"expression": "*.cadlate.test", "listType": "WHITE", "storeId": "default",
+                                                 "cookieNames": [], "cleanSiteData": [], "id": "Late1"}]}, indent=2), encoding="utf-8")
+        fx.open_app()
+        choose(fx, "#importBtn", late)
+        check("from the dashboard: the preview shows under Sites", wait(lambda: fx.shown("#importSlotSites #importYes"), 4)
+              and fx.xtext("#importText").startswith("1 site will be added to your keep list: 1 site kept always"), fx.xtext("#importText"))
+        fx.click("#importYes")
+        check("importing it takes it off the waiting list", wait(lambda: fx.keep().get("cadlate.test") == "always", 4)
+              and "cadlate.test" not in fx.pending() and len(fx.names("cadlate.test")) == 3, fx.pending())
+        check("the dashboard says where to find them", wait(lambda: fx.xtext("#importText") == "Added 1 site to your keep list. The Kept filter below shows them.", 3),
+              fx.xtext("#importText"))
+        fx.grace(G)
+
+        # ---- the same list again, and files that are not one
+        kept_now = fx.keep()
+        choose(fx, "#importBtn", CAD_FILE)
+        check("the same list again: nothing new to add, and nothing to click but Close",
+              wait(lambda: fx.xtext("#importText") == "Nothing new to add: every site in this list is on your keep list already.", 4)
+              and not fx.shown("#importYes") and fx.xtext("#importNo") == "Close" and len(import_groups(fx).get("already") or []) == 11,
+              (fx.xtext("#importText"), import_groups(fx).get("already")))
+        notes_file = tmp / "sites.txt"
+        notes_file.write_text("example.com\nother.com\n", encoding="utf-8")
+        choose(fx, "#importBtn", notes_file)
+        check("a file that is not a Cookie AutoDelete list is refused, with how to get the right one",
+              wait(lambda: (fx.xtext("#importText") or "").startswith("This file is not a Cookie AutoDelete keep list."), 4)
+              and fx.xtext("#importHead") == "Not imported: sites.txt", fx.xtext("#importText"))
+        empty = tmp / "CAD_Expressions_empty.json"
+        empty.write_text("{}", encoding="utf-8")
+        choose(fx, "#importBtn", empty)
+        check("an empty export says it is empty", wait(lambda: fx.xtext("#importText") == "This Cookie AutoDelete keep list is empty: there are no sites in it.", 4),
+              fx.xtext("#importText"))
+        check("none of that changed the keep list", fx.keep() == kept_now, fx.keep())
+        fx.click("#importNo")
+        check("Close hides the panel", not fx.shown("#importBox"))
+
+        # ---- nothing of the file is kept beyond the sites
+        dump = json.dumps(fx.store(None)) + json.dumps(fx.sess(None))
+        check("storage holds the sites, not the file or its other entries",
+              not any(x in dump for x in ("cadpriv", "cadnone", "nomatch", "CAD_Expressions", "fe80", "notes.html", "Ja8Ks2dFg")), dump[:300])
+        check("Good to know mentions the import", "Moving from Cookie AutoDelete." in fx.xtext("#about"))
+    finally:
+        fx.quit()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 SESSIONS = {"main": session_main, "fpi": session_fpi, "suspend": session_suspend, "access": session_access,
-            "restart": session_restart, "private": session_private, "control": session_control}
+            "restart": session_restart, "private": session_private, "control": session_control, "import": session_import}
 
 
 def check_more_addons(api):

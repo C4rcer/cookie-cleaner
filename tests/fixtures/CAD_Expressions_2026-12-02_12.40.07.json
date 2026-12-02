@@ -1,0 +1,140 @@
+{
+  "default": [
+    {
+      "expression": "_Default:WHITE",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Hk3JxQ2pZ"
+    },
+    {
+      "expression": "*.cadnone.test",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "q8VbN0aXk",
+      "cleanAllCookies": false
+    },
+    {
+      "expression": "*.cadpart.test",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [
+        "sid_ZQXNAME"
+      ],
+      "cleanSiteData": [],
+      "id": "Zr1Lw7cTe",
+      "cleanAllCookies": false
+    },
+    {
+      "expression": "*.example.com",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "c0Rm2uVsQ"
+    },
+    {
+      "expression": "*cadglob*",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "a5JkP3sYw"
+    },
+    {
+      "expression": "/cadrx\\.test$/",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Ux2Fd9qEo"
+    },
+    {
+      "expression": "cadcomma1.test, cadcomma2.test",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Pm6Tz1bVr"
+    },
+    {
+      "expression": "fe80::/10",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Ye4Hs8nLc"
+    },
+    {
+      "expression": "file:///C:/Users/someone/notes.html",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Wd7Qa2mKx"
+    },
+    {
+      "expression": "nomatch-*.test",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Bn3Vc6fGh"
+    },
+    {
+      "expression": "shop.example.co.uk",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Lk9Ej4rTs"
+    },
+    {
+      "expression": "www.cadkept.test",
+      "listType": "WHITE",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Gt5Ry0uIo"
+    },
+    {
+      "expression": "_Default:GREY",
+      "listType": "GREY",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Mx1Nb7vCz"
+    },
+    {
+      "expression": "alice.github.io",
+      "listType": "GREY",
+      "storeId": "default",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Ja8Ks2dFg"
+    }
+  ],
+  "firefox-container-1": [
+    {
+      "expression": "*.cadbox.test",
+      "listType": "WHITE",
+      "storeId": "firefox-container-1",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Oq3Wp6eRt"
+    }
+  ],
+  "firefox-private": [
+    {
+      "expression": "*.cadpriv.test",
+      "listType": "WHITE",
+      "storeId": "firefox-private",
+      "cookieNames": [],
+      "cleanSiteData": [],
+      "id": "Ih4Ug7yTr"
+    }
+  ]
+}

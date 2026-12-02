@@ -52,13 +52,15 @@
         <p class="step">Step 2 of 2</p>
         <h2>Which sites do you want to stay signed in to?</h2>
         <p class="muted">Tick them. Every other site is signed out after you close it. You can change this list at any time.</p>
+        <p class="import-hint muted">Coming from Cookie AutoDelete? <button id="setupImport" class="link-btn" type="button">Import its keep list</button> and its sites are ticked for you.</p>
+        <div id="importSlotSetup"></div>
         <input id="setupFilter" type="search" placeholder="Find a site" aria-label="Find a site">
         <div id="openGroup">
           <h3>Open in a tab right now</h3>
           <ul id="setupOpen" class="plain picks"></ul>
         </div>
         <div id="otherGroup">
-          <h3>Other sites with cookies</h3>
+          <h3>Other sites</h3>
           <ul id="setupOther" class="plain picks"></ul>
         </div>
         <p id="setupNone" class="muted" hidden>No sites match.</p>
@@ -96,6 +98,23 @@
         <button class="btn" type="submit">Add to keep list</button>
         <span id="addMsg" class="muted"></span>
       </form>
+      <div class="row import-row">
+        <button id="importBtn" class="btn" type="button">Import from Cookie AutoDelete</button>
+        <span class="muted small-text">Its keep list, as saved with Export Expressions on its List of Expressions page.</span>
+      </div>
+      <div id="importSlotSites">
+        <div id="importBox" class="import-box" hidden>
+          <p id="importHead" class="import-head"></p>
+          <p id="importText"></p>
+          <div id="importLists" class="import-lists"></div>
+          <ul id="importNotes" class="points import-notes"></ul>
+          <div class="row">
+            <button id="importYes" class="btn primary" type="button"></button>
+            <button id="importNo" class="btn" type="button">Cancel</button>
+          </div>
+        </div>
+      </div>
+      <input id="importFile" type="file" accept=".json,application/json" hidden>
       <div class="row filters">
         <button class="chip" type="button" data-filter="all" aria-pressed="true">All</button>
         <button class="chip" type="button" data-filter="kept" aria-pressed="false">Kept</button>
@@ -146,6 +165,7 @@
         <li><strong>Embedded content.</strong> Cookies that Firefox stores for a site's embedded content (Total Cookie Protection) belong to the site you visited, and are kept or cleaned together with it.</li>
         <li><strong>Containers.</strong> A site is cleaned in all containers at once, and only when it is open in none of them.</li>
         <li><strong>Private windows.</strong> Dustpan does not run there. Firefox deletes private cookies itself when the last private window closes.</li>
+        <li><strong>Moving from Cookie AutoDelete.</strong> Its keep list can be imported under Sites. Its whitelist becomes "keep always", its greylist "keep until Firefox closes". Nothing is changed until you have seen the list and confirmed it.</li>
         <li><strong>Cookies only.</strong> Other things a site may store in your browser, such as local storage, are not touched in this version.</li>
         <li><strong>On your device.</strong> Dustpan sends nothing anywhere. The keep list, the settings and the activity list stay in this Firefox.</li>
       </ul>

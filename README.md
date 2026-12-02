@@ -58,6 +58,39 @@ the guid returned 404 on 2026-11-12.
   Undo afterwards.
 - **"Not now"** on the waiting list skips one clean; **Keep** on it keeps the
   site.
+- **Import from Cookie AutoDelete**: its exported keep list, in the setup or
+  under Sites. A preview shows every site and what was left out before
+  anything changes. See [Moving from Cookie AutoDelete](#moving-from-cookie-autodelete).
+
+## Moving from Cookie AutoDelete
+
+Cookie AutoDelete (CAD) saves its keep list with "Export Expressions..." on the
+"List of Expressions" page of its settings, as `CAD_Expressions_<date>.json`.
+The format was read from CAD 3.8.2's source (`Expressions.tsx`, `Libs.ts`,
+`CleanupService.ts`, `Global.d.ts`): one list per cookie store, each entry
+`{ expression, listType, storeId, cookieNames, cleanSiteData, cleanAllCookies?, id }`.
+`shared/cad.js` reads it; the dashboard reads the file, the background says
+what an import would do (`import:plan`), and only the confirmed list is written
+(`import:apply`, which only adds: a site already kept keeps its level).
+
+| CAD | Dustpan |
+| --- | --- |
+| `WHITE` (whitelist) | keep always |
+| `GREY` (greylist, cleaned at browser restart) | keep until Firefox closes |
+| a site on both lists | keep always |
+| `example.com`, `*.example.com`, `mail.example.com` | the whole site, example.com |
+| a glob (`*` elsewhere), a `/regular expression/`, an IPv4 range | the sites it matches now among the hosts this Firefox has cookies or tabs for; the pattern itself is not kept |
+| several expressions in one entry, comma-separated | split the way CAD splits them (not inside a regular expression) |
+| `cleanAllCookies: false` with cookie names (keep only those) | the whole site, with a note |
+| `cleanAllCookies: false` without names (CAD kept none) | left out |
+| a container's list (`firefox-container-N`) | kept in every container, with a note |
+| the private-window list (`firefox-private`, `private`) | left out: Dustpan does not run in private windows |
+| `_Default:WHITE`, `_Default:GREY` | ignored: they are CAD's options for new entries, not sites |
+| local files, IPv6 ranges, what CAD itself refuses | left out, each with its reason |
+
+CAD's settings file (`CAD_CoreSettings_<date>.json`) has no sites in it; the
+import recognises it and says which file to take instead. Nothing of the file
+is stored, only the sites that were added.
 
 ## The rules
 
@@ -204,6 +237,7 @@ src/                      everything that ships
   popup/                  toolbar popup: status, this site, waiting, recent cleans
   app/                    dashboard (also the options page): setup, sites, activity, settings, support
   shared/psl.js           site of a host / address, from the Public Suffix List
+  shared/cad.js           reading Cookie AutoDelete's exported keep list (no storage, no cookies)
   shared/config.js        defaults and limits
   shared/util.js          small UI helpers, the activity line, texts
   shared/base.css         colors, buttons, lists
@@ -213,7 +247,8 @@ src/                      everything that ships
   icons/icon.svg
 store-assets/listing.json AMO listing text, category, Ko-fi contributions_url
 store-assets/screenshots/ 1280x800 listing images (made by tests/screenshots.py)
-tests/                    real-Firefox E2E, suffix-list unit test, local test server, screenshots
+tests/                    real-Firefox E2E, suffix-list and CAD unit tests, local test server, screenshots
+tests/fixtures/           a CAD keep list and settings file, in the exact form CAD 3.8.2 writes them
 tools/release.py          build / lint / submit / status / contrib / screenshots
 ```
 
@@ -222,8 +257,9 @@ tools/release.py          build / lint / submit / status / contrib / screenshots
 ```powershell
 python tools/release.py lint                 # build + web-ext lint the zip (expect 0/0/0)
 node tests/psl_test.mjs                      # suffix list: 69 cases
+node tests/cad_test.mjs                      # Cookie AutoDelete import: 52 cases
 python -m pip install selenium pillow        # once, ideally in a venv, for the tests
-python tests/e2e_firefox.py                  # all seven sessions, 203 checks, about 10 minutes
+python tests/e2e_firefox.py                  # all eight sessions, 245 checks, about 10 minutes
 python tests/e2e_firefox.py access           # one session by name
 python tests/screenshots.py                  # regenerate store screenshots
 ```
@@ -233,17 +269,18 @@ profiles and visits pages from `tests/server.py` under made-up host names
 (`network.dns.localDomains`). The grace delay is set to 3 s (6 s in `suspend`).
 Never run it against a real profile.
 
-Result on Firefox 147.0.3 (2026-11-12): 203 of 203, plus 69 of 69 in
-`psl_test.mjs`.
+Result on Firefox 147.0.3 (2026-12-02, version 0.1.3): 245 of 245, plus 69 of
+69 in `psl_test.mjs` and 52 of 52 in `cad_test.mjs`.
 
 | Session | Checks | What it covers |
 | --- | --- | --- |
-| `main` | 129 | Firefox's default cookie settings (Total Cookie Protection on). Manifest permissions; no tab on install. Off after install: closing a tab only logs a preview, nothing is deleted, "turn on" is refused until the setup is done. The setup: its words, open sites listed first, the summary and button count, nothing deleted when it is turned on. A site cleaned after its last tab closes, not before the delay, HttpOnly, session and domain-wide cookies included, and the server no longer sees the cookie. Keep always from one popup click, never cleaned, refused by both clean buttons. Subdomains grouped; `example.co.uk` vs `other.co.uk` and `alice.github.io` vs `bob.github.io` kept apart. A tab in another window, a tab in a container. The grace delay: reopening inside it, a full new wait after, "Not now". Restore: exact cookies back, HttpOnly too, the site knows the browser again, "Keep this site" after a restore, "Can no longer be restored" after 15 minutes, late restore refused, the memory buffer purged, the 4 MB cap. Partitioned cookies: cleaned and restored with the visited site, a tracker's own cookies apart from its partitioned ones, a kept site keeping what it embeds. Clean now (popup and dashboard) and clean everything: confirmation with the exact numbers, Cancel, Undo. Keep until Firefox closes while it stays open. Same-tab navigation both ways. Turning it off during a wait. The "restore session?" page. A tab closed by the browser itself. Going through the setup again. No cookie name or value in storage.local, the log, the popup or the dashboard. Dashboard keep list, filters, settings, activity. The thank-you card only after 1,000 cookies, "Don't ask again". Ko-fi links. The real toolbar popup. |
+| `main` | 142 | Firefox's default cookie settings (Total Cookie Protection on). Manifest permissions; no tab on install. Off after install: closing a tab only logs a preview, nothing is deleted, "turn on" is refused until the setup is done. The setup: its words, open sites listed first, the summary and button count, nothing deleted when it is turned on. A site cleaned after its last tab closes, not before the delay, HttpOnly, session and domain-wide cookies included, and the server no longer sees the cookie. Keep always from one popup click, never cleaned, refused by both clean buttons. Subdomains grouped; `example.co.uk` vs `other.co.uk` and `alice.github.io` vs `bob.github.io` kept apart. A tab in another window, a tab in a container. The grace delay: reopening inside it, a full new wait after, "Not now". Restore: exact cookies back, HttpOnly too, the site knows the browser again, "Keep this site" after a restore, "Can no longer be restored" after 15 minutes, late restore refused, the memory buffer purged, the 4 MB cap. Partitioned cookies: cleaned and restored with the visited site, a tracker's own cookies apart from its partitioned ones, a kept site keeping what it embeds. Clean now (popup and dashboard) and clean everything: confirmation with the exact numbers, Cancel, Undo. Keep until Firefox closes while it stays open. Same-tab navigation both ways. Turning it off during a wait. The "restore session?" page. A tab closed by the browser itself. Going through the setup again. No cookie name or value in storage.local, the log, the popup or the dashboard. Dashboard keep list, filters, settings, activity. The thank-you card only after 1,000 cookies, "Don't ask again". Ko-fi links. The real toolbar popup. |
 | `fpi` | 12 | `privacy.firstparty.isolate` on: every cookie carries `firstPartyDomain`; an embedded widget's cookies go with the visited site; grace delay, grouping, restore with HttpOnly, keep. |
 | `suspend` | 13 | `extensions.background.idle.timeout` 2 s, grace 6 s. The background page is seen "stopped" during the wait; the alarm wakes it and the site is cleaned on time from storage; Restore works from the stopped state; reopening wakes it and cancels the wait; what a tab has visited survives the stop. |
 | `access` | 14 | Site access switched off the way about:addons does it: noticed at once, the waiting list dropped, "!" on the button, nothing cleaned, both pages say "Paused" and why, clean buttons refuse; "Give access back" works and cleans nothing by itself; cleaning resumes for tabs closed after that. |
 | `restart` | 22 | The add-on stopped and started with Firefox's start reason (`runtime.onStartup`, empty `storage.session`). Keep until Firefox closes ends at the start (cleaned after the minute, not before half of it), unless its tab came back; keep always untouched; a tab closed just before quitting is cleaned after the start; sites that were open at the end are left alone by default and cleaned with the option on; "Not now" still works; cleaning carries on afterwards. |
 | `private` | 10 | A private window next to a normal one: Dustpan is not allowed there, sees no private tab, is refused the private store; the same site in a normal tab is cleaned while its private cookies stay; nothing about a private-only site is stored. |
+| `import` | 29 | Cookie AutoDelete's keep list. In the setup: its settings file recognised and the right file named; the preview with sites by level, the one already kept left alone, what each pattern matched, what was left out and why, and the five notes; nothing changed until Add, Cancel changes nothing; Add ticks the sites in the setup and finishing keeps their levels. Afterwards the imported sites keep their cookies (a pattern's and the greylisted one's too) while a site in no list is cleaned. From the dashboard: a site waiting to be cleaned stops waiting when an import keeps it; the same list again adds nothing; a text file and an empty export are refused; nothing of the file is stored. |
 | `control` | 3 | The same add-on with the Public Suffix List swapped for "the last two labels are the site": the grouping checks then fail (both `co.uk` sites become one, `github.io` users share one), which proves `main` tests the real list. |
 
 Things measured in Firefox 147 while building this:
@@ -280,6 +317,11 @@ v0.1.0 awaiting review. AMO validation 0 errors, 0 warnings, 0 notices. Read
 back: 7 bold headings and no escaped tags, Ko-fi Contribute button, Firefox
 desktop only, MPL-2.0, category privacy-security, 3 screenshots 1280x800
 (preview ids 449474, 449475, 449476) with the captions from `listing.json`.
+
+0.1.3 (the Cookie AutoDelete import) was submitted on 2026-12-02, with the new
+summary and description (8 bold headings) and new screenshots 2 and 3. AMO's
+Markdown reads a pair of asterisks as italics, so the description must not
+quote a pattern like `*.google.*`.
 
 ```powershell
 python tools/release.py submit --notes "First release"
