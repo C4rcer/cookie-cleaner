@@ -8,7 +8,15 @@ export const DEFAULTS = {
   graceSec: 30,          // wait this long after a site's last tab closed
   onNavigate: false,     // also clean a site when its tab moves on to another site
   cleanOpenAtQuit: false, // at Firefox start, clean sites that were open when Firefox closed
+  siteData: false,       // also clear a cleaned site's local storage, IndexedDB and service workers
 };
+
+// Site data is cleared through browsingData, which Firefox is only asked for
+// when the user switches that setting on.
+export const DATA_PERMISSION = { permissions: ["browsingData"] };
+export const HOSTS_PER_SITE = 40;    // host names remembered for one site
+export const HOSTS_SITES_MAX = 500;  // sites with remembered host names
+export const HOSTS_PER_CALL = 400;   // host names handed to Firefox in one call
 
 // What the settings page offers. The background accepts any whole number of
 // seconds from 1 to 3600, so the tests can use a short wait.

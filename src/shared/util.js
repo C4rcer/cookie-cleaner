@@ -65,6 +65,10 @@ export const RESTORE_MINUTES = Math.round(RESTORE_MS / 60000);
 
 export const GONE_FOR_GOOD = `Deleted cookies are kept in memory for ${RESTORE_MINUTES} minutes so a clean can be undone. After that, or once Firefox has been closed, they are gone for good.`;
 
+// Said wherever site data is about to be deleted, or has been.
+export const NO_WAY_BACK = "Site data can not be put back.";
+export const DATA_NOT_RESTORED = "Restore puts cookies back. What a site stored besides cookies can not be put back.";
+
 /**
  * One line of the activity list: what was cleaned, how many cookies, when, and
  * either a Restore button or the plain statement that a restore is no longer
@@ -73,26 +77,34 @@ export const GONE_FOR_GOOD = `Deleted cookies are kept in memory for ${RESTORE_M
 export function logItem(entry, now, onRestore) {
   const li = el("li", { class: "log-item", dataset: { id: entry.id, kind: entry.kind, site: entry.site } });
   const what = el("div", { class: "log-what" });
+  // "3 cookies", "3 cookies and site data", or "site data" for a site that had no cookies.
+  const things = (data) => (!data ? cookieCount(entry.count) : entry.count ? `${cookieCount(entry.count)} and site data` : "site data");
   if (entry.kind === "preview") {
     what.append(el("span", { class: "tag" }, "Preview"), el("span", { class: "site" }, entry.site));
-    li.append(what, el("div", { class: "log-meta muted" }, `would have been cleaned: ${cookieCount(entry.count)} · ${ago(entry.at, now)}`));
+    li.append(what, el("div", { class: "log-meta muted" }, `would have been cleaned: ${things(!!entry.data)} · ${ago(entry.at, now)}`));
     return li;
   }
   what.append(el("span", { class: "site" }, entry.site));
   const how = entry.kind === "manual" ? "cleaned by you" : entry.kind === "start" ? "cleaned when Firefox started" : "cleaned";
-  let meta = `${how}: ${cookieCount(entry.count)} · ${ago(entry.at, now)}`;
+  // entry.data: "cleared" when the site's local storage, IndexedDB and service workers went too, "failed" when Firefox refused.
+  const data = entry.data === "cleared";
+  let meta = `${how}: ${things(data)} · ${ago(entry.at, now)}`;
   if (entry.left) meta += ` · ${entry.left} could not be deleted`;
+  if (entry.data === "failed") meta += " · site data could not be cleared";
   li.append(what, el("div", { class: "log-meta muted" }, meta));
   const side = el("div", { class: "log-side" });
   if (entry.restoredAt) {
-    side.append(el("span", { class: "tag ok", dataset: { restore: "done" } }, entry.restored === entry.count ? "Restored" : `Restored ${entry.restored} of ${entry.count}`));
+    const back = entry.restored === entry.count ? "Restored" : `Restored ${entry.restored} of ${entry.count}`;
+    side.append(el("span", { class: "tag ok", dataset: { restore: "done" }, title: data ? DATA_NOT_RESTORED : null }, data ? `${back}: cookies` : back));
+  } else if (!entry.count) {
+    side.append(el("span", { class: "muted small-text", dataset: { restore: "none" }, title: DATA_NOT_RESTORED }, "Nothing to restore"));
   } else if (entry.restoreUntil > now) {
     const left = Math.max(1, Math.ceil((entry.restoreUntil - now) / 60000));
     side.append(el("button", {
       class: "btn small", type: "button", dataset: { restore: "can" },
-      title: `Puts the deleted cookies back. Possible for ${left} more ${left === 1 ? "minute" : "minutes"}.`,
+      title: `Puts the deleted cookies back. Possible for ${left} more ${left === 1 ? "minute" : "minutes"}.${data ? " The site data stays deleted." : ""}`,
       onclick: () => onRestore(entry),
-    }, "Restore"));
+    }, data ? "Restore cookies" : "Restore"));
   } else {
     side.append(el("span", { class: "muted small-text", dataset: { restore: "gone" }, title: GONE_FOR_GOOD }, "Can no longer be restored"));
   }
@@ -120,10 +132,36 @@ export async function requestAccess() {
 
 /** "Deleted 14 cookies from 3 sites." for the result of a clean. */
 export function cleanedText(entries, site) {
-  const total = entries.reduce((n, e) => n + e.count, 0);
   if (!entries.length) return site ? `${site} had no cookies to delete.` : "There was nothing to delete.";
-  if (entries.length === 1) return `Deleted ${cookieCount(total)} for ${entries[0].site}.`;
-  return `Deleted ${cookieCount(total)} from ${siteCount(entries.length)}.`;
+  const total = entries.reduce((n, e) => n + e.count, 0);
+  const data = entries.some((e) => e.data === "cleared");
+  const where = entries.length === 1 ? `for ${entries[0].site}` : `from ${siteCount(entries.length)}`;
+  let text;
+  if (total) text = `Deleted ${cookieCount(total)}${data ? " and the site data" : ""} ${where}.`;
+  else if (data) text = `Deleted the site data ${where}. There were no cookies.`;
+  else text = entries.length === 1 ? `${entries[0].site} had no cookies to delete.` : "There were no cookies to delete.";
+  if (entries.some((e) => e.data === "failed")) text += " Firefox could not clear the site data.";
+  if (data) text += ` ${NO_WAY_BACK}`;
+  return text;
+}
+
+/** What a manual clean of one site asks before anything is deleted: { text, yes }. */
+export function cleanQuestion(site, count, data, open) {
+  const openNote = open ? " It is open in a tab right now." : "";
+  if (!data) return { text: `Delete ${cookieCount(count)} for ${site} now? You will be signed out of it.${openNote}`, yes: `Delete ${cookieCount(count)}` };
+  if (!count) return { text: `Delete what ${site} stored besides cookies? It has no cookies. ${NO_WAY_BACK}${openNote}`, yes: "Delete site data" };
+  return {
+    text: `Delete ${cookieCount(count)} and the site data for ${site} now? You will be signed out of it. ${NO_WAY_BACK}${openNote}`,
+    yes: `Delete ${cookieCount(count)} and site data`,
+  };
+}
+
+/** The same for "Clean everything not kept". */
+export function sweepQuestion(sweep, data) {
+  const what = `${cookieCount(sweep.cookies)} from ${siteCount(sweep.sites.length)}`;
+  const left = `Sites with an open tab (${sweep.open}) and sites on your keep list (${sweep.kept}) are left alone.`;
+  if (!data) return { text: `Delete ${what}? You will be signed out of them. ${left}`, yes: `Delete ${what}` };
+  return { text: `Delete ${what}, and what those sites stored besides cookies? You will be signed out of them. ${NO_WAY_BACK} ${left}`, yes: `Delete ${what} and site data` };
 }
 
 export function restoredText(results) {
@@ -133,5 +171,6 @@ export function restoredText(results) {
   const of = done.reduce((n, r) => n + r.of, 0);
   const where = done.length === 1 ? `for ${done[0].site}` : `for ${siteCount(done.length)}`;
   const base = set === of ? `Put back ${cookieCount(set)} ${where}.` : `Put back ${set} of ${cookieCount(of)} ${where}; the rest had expired.`;
-  return `${base} Reload the page to be signed in again.`;
+  const data = done.some((r) => r.data) ? " The site data that was cleared with them stays deleted." : "";
+  return `${base} Reload the page to be signed in again.${data}`;
 }

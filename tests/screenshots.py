@@ -3,7 +3,7 @@
   python tools/release.py build
   python tests/screenshots.py          (needs selenium + pillow)
 
-Writes store-assets/screenshots/{1-popup,2-setup,3-sites}.png. The sites are
+Writes store-assets/screenshots/{1-popup,2-setup,3-sites,4-site-data}.png. The sites are
 made up (tests/demo/*.html served by tests/server.py under .example host
 names, which set a few cookies each); nothing here ships in the add-on. The
 cookies, the setup, the cleans and the restore entries are made the real way;
@@ -31,6 +31,8 @@ W, H = 1280, 800
 # (Firefox only does scales where 60 / scale is a whole number).
 DPR = 1.25
 MIN = 60000
+# The fourth picture shows two cards at once, so it is taken at a larger page size and scaled to 1280x800.
+VIEW4 = (1248, 780)
 
 GAZETTE = "www.harbourgazette.example"
 SITES = {  # host: cookies it sets
@@ -189,6 +191,29 @@ def main():
         time.sleep(0.8)
         fx.d.save_screenshot(str(OUT / "3-sites.png"))
         fit(Image.open(OUT / "3-sites.png")).save(OUT / "3-sites.png")
+
+        # ---- 4: site data switched on by a real click, then a clean that took it along
+        fx.send("pending:cancel", site="sailors.example")
+        fx.api("""const got = await browser.storage.local.get("log");
+                  await browser.storage.local.set({ log: got.log.filter((e) => e.site === "ferrytickets.example") });""")
+        print("app viewport:", set_viewport(fx, *VIEW4))
+        fx.open_app("#settings")
+        fx.click("#siteData")
+        wait(lambda: fx.settings().get("siteData") is True, 5)
+        fx.grace(1)
+        fx.close(fx.open(u("shop.harbourshop.example")))
+        wait(lambda: any(e.get("data") == "cleared" for e in fx.log(site="harbourshop.example")), 8)
+        fx.grace(30)
+        print("log:", [(e["site"], e["count"], e.get("data")) for e in fx.log()])
+        time.sleep(1.0)
+        print("activity and settings heights:", fx.xjs(
+            "return ['#activity', '#settings'].map((s) => Math.round(document.querySelector(s).getBoundingClientRect().height));"))
+        scroll_to(fx, "#activity", 64)
+        time.sleep(0.8)
+        fx.d.save_screenshot(str(OUT / "4-site-data.png"))
+        big = Image.open(OUT / "4-site-data.png").convert("RGB")
+        big = big.crop((0, 0, round(VIEW4[0] * DPR), round(VIEW4[1] * DPR)))
+        big.resize((W, H), Image.LANCZOS).save(OUT / "4-site-data.png")
     finally:
         fx.quit()
         httpd.shutdown()

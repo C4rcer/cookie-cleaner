@@ -1,6 +1,8 @@
 import { wireSupportLinks, maybeShowMilestone } from "../shared/support.js";
 import { graceLabel, KEEP_ALWAYS, KEEP_SESSION } from "../shared/config.js";
-import { $, el, send, cookieCount, siteCount, until, debounce, logItem, requestAccess, cleanedText, restoredText } from "../shared/util.js";
+import {
+  $, el, send, cookieCount, siteCount, until, debounce, logItem, requestAccess, cleanedText, restoredText, cleanQuestion, sweepQuestion,
+} from "../shared/util.js";
 
 const RECENT = 5;
 const params = new URLSearchParams(location.search);
@@ -38,11 +40,12 @@ function notice(text, actions = []) {
 }
 
 function undoButton(entries) {
-  if (!entries.length) return [];
+  const back = entries.filter((e) => e.count > 0); // cookies can be put back, site data can not
+  if (!back.length) return [];
   return [el("button", {
     class: "btn small", type: "button", id: "undo",
-    onclick: () => restore(entries.map((e) => e.id)),
-  }, "Undo")];
+    onclick: () => restore(back.map((e) => e.id)),
+  }, back.some((e) => e.data === "cleared") ? "Undo: put the cookies back" : "Undo")];
 }
 
 async function restore(ids) {
@@ -113,6 +116,7 @@ function drawSite(s) {
   if (tab.keep === KEEP_ALWAYS) text = "On your keep list. Dustpan never cleans it.";
   else if (tab.keep === KEEP_SESSION) text = "Kept until Firefox closes. It is cleaned the next time Firefox starts.";
   else if (!s.access) text = "Dustpan can not see this site's cookies right now.";
+  else if (s.settings.enabled && s.settings.siteData) text = `Its cookies and its site data will be deleted ${grace} after you close its last tab.`;
   else if (s.settings.enabled) text = `Will be cleaned ${grace} after you close its last tab.`;
   else text = `Would be cleaned ${grace} after you close its last tab, if automatic cleaning were on.`;
   $("#siteState").textContent = text;
@@ -121,8 +125,10 @@ function drawSite(s) {
   $("#unkeep").hidden = !tab.keep;
   const clean = $("#cleanSite");
   clean.hidden = !!tab.keep;
-  clean.disabled = !s.access || !tab.count;
-  clean.title = tab.count ? "Delete this site's cookies now. You will be asked first." : "This site has no cookies.";
+  // With site data switched on there is something to clean even where there are no cookies.
+  clean.disabled = !s.access || (!tab.count && !s.settings.siteData);
+  clean.title = s.settings.siteData ? "Delete this site's cookies and site data now. You will be asked first."
+    : tab.count ? "Delete this site's cookies now. You will be asked first." : "This site has no cookies.";
 }
 
 function drawPending(s) {
@@ -210,7 +216,8 @@ for (const [id, level] of [["keepAlways", KEEP_ALWAYS], ["keepSession", KEEP_SES
 
 $("#cleanSite").addEventListener("click", () => {
   const { site, count } = state.tab;
-  ask(`Delete ${cookieCount(count)} for ${site} now? You will be signed out of it.`, `Delete ${cookieCount(count)}`, async () => {
+  const q = cleanQuestion(site, count, state.settings.siteData, false);
+  ask(q.text, q.yes, async () => {
     const res = await send("clean:site", { site });
     const entries = (res && res.entries) || [];
     notice(res && res.ok ? cleanedText(entries, site) : "Nothing was deleted.", undoButton(entries));
@@ -218,14 +225,13 @@ $("#cleanSite").addEventListener("click", () => {
 });
 
 $("#cleanAll").addEventListener("click", () => {
-  const { sites, cookies, open, kept } = state.sweep;
-  const what = `${cookieCount(cookies)} from ${siteCount(sites.length)}`;
-  ask(`Delete ${what}? You will be signed out of them. Sites with an open tab (${open}) and sites on your keep list (${kept}) are left alone.`,
-    `Delete ${what}`, async () => {
-      const res = await send("clean:all", { sites });
-      const entries = (res && res.entries) || [];
-      notice(res && res.ok ? cleanedText(entries) : "Nothing was deleted.", undoButton(entries));
-    });
+  const { sites } = state.sweep;
+  const q = sweepQuestion(state.sweep, state.settings.siteData);
+  ask(q.text, q.yes, async () => {
+    const res = await send("clean:all", { sites });
+    const entries = (res && res.entries) || [];
+    notice(res && res.ok ? cleanedText(entries) : "Nothing was deleted.", undoButton(entries));
+  });
 });
 
 $("#confirmYes").addEventListener("click", async () => {

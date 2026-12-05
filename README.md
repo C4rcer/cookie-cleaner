@@ -1,8 +1,9 @@
 # Dustpan: Auto Cookie Cleaner
 
 Firefox add-on (desktop) that deletes a site's cookies shortly after you close
-its last tab, except for the sites you choose to keep. Free, every feature
-unlocked, no ads, no tracking, optional Ko-fi tip.
+its last tab, except for the sites you choose to keep. On request it clears
+what the site stored besides cookies too. Free, every feature unlocked, no
+ads, no tracking, optional Ko-fi tip.
 
 Why this one: the add-on people use for this, Cookie AutoDelete, has about
 158k daily users on AMO and has not been updated since 2022-12. The design goal
@@ -61,6 +62,13 @@ the guid returned 404 on 2026-11-12.
 - **Import from Cookie AutoDelete**: its exported keep list, in the setup or
   under Sites. A preview shows every site and what was left out before
   anything changes. See [Moving from Cookie AutoDelete](#moving-from-cookie-autodelete).
+- **The keep list as a file**: Export under Sites saves it, Import takes it
+  back, in this Firefox or another one, through the same preview. See
+  [The keep list as a file](#the-keep-list-as-a-file).
+- **Site data, as an option** (off by default): with "Also clear what a site
+  stored besides cookies" on, a cleaned site also loses its local storage, its
+  IndexedDB databases and its service workers. That part can not be restored,
+  and every question and message says so. See [Site data](#site-data).
 
 ## Moving from Cookie AutoDelete
 
@@ -91,6 +99,92 @@ what an import would do (`import:plan`), and only the confirmed list is written
 CAD's settings file (`CAD_CoreSettings_<date>.json`) has no sites in it; the
 import recognises it and says which file to take instead. Nothing of the file
 is stored, only the sites that were added.
+
+## The keep list as a file
+
+"Export keep list" under Sites saves the keep list as
+`dustpan-keep-list-<date>.json`:
+
+```json
+{
+  "kind": "dustpan-keep-list",
+  "version": 1,
+  "exported": "2026-12-05T08:30:00.000Z",
+  "keep": { "bank.example": "session", "example.com": "always" }
+}
+```
+
+The sites sorted by name, each with `always` or `session`, and nothing else:
+no settings, no activity, no cookies. "Import a keep list" (and the import in
+the setup) takes such a file or Cookie AutoDelete's export; `shared/keepfile.js`
+knows its own by `kind`. The import goes through the same preview and the same
+two messages (`import:plan`, `import:apply`), so it only adds: a site that is
+kept already keeps its level, and nothing is ever removed.
+
+A file may be edited by hand. A host name or an address becomes its site, the
+same site twice is kept at the longer level (`always`), and an entry that is no
+site or has another level is listed as left out, with the reason. A file with
+a higher `version` is refused ("saved by a newer version of Dustpan"). Nothing
+of the file is stored, only the sites that were added.
+
+## Site data
+
+Off by default: "Also clear what a site stored besides cookies" in the
+settings. Ticking it asks Firefox for the optional `browsingData` permission
+(Firefox's prompt reads "Clear recent browsing history, cookies, and related
+data"), on that click and not before. Unticking it gives the permission back.
+If the permission is switched off in about:addons, the setting switches itself
+off.
+
+With it on, a clean (automatic, by hand, at Firefox's start) also clears the
+site's local storage, its IndexedDB databases and its service workers, and the
+activity line reads "cleaned: 9 cookies and site data". None of that can be
+put back: Restore is for cookies, its button then reads "Restore cookies", and
+every confirmation and result says "Site data can not be put back." A site
+without any cookies is cleaned and listed too ("cleaned: site data").
+
+What `browsingData.remove` does in Firefox 147, measured with a test server
+that doubles as an HTTP proxy (so that `http://any.name/` is a site on the
+usual port):
+
+| Data type | With `hostnames` | Containers and private windows |
+| --- | --- | --- |
+| `localStorage`, `indexedDB` | exactly the names passed, nothing above or below them; a site on a port of its own needs `host:port` | with `cookieStoreId`: that store only. Without it: every container, and a private window's IndexedDB as well |
+| `serviceWorkers` | the name and everything below it, on any port | always everywhere, private windows included; naming a `cookieStoreId` is refused |
+| `cache` | not cleared for a host name (a full clear does clear it) | naming a `cookieStoreId` is refused |
+| Cache API (`caches`) | no data type removes it | |
+
+More from the same measurements:
+
+- A host name must be exactly what `new URL("http://" + name).host` gives
+  back. One name that is not (upper case, Unicode, an IPv6 address without
+  brackets, a port that is the usual one) makes Firefox refuse the whole call.
+- What embedded content stored is cleared by its own host name, in every site
+  it was embedded in. The host name of the embedding site does not reach it.
+- A container that no longer exists is refused ("Invalid cookieStoreId").
+- Clearing works with the page still open, and right after its tab closed.
+- A call takes 10 to 15 ms; 600 host names in one call about 90 ms.
+- After `permissions.request` in the dashboard, `browser.browsingData` is
+  there at once, in that page and in the running background page.
+
+What Dustpan does with that:
+
+- **Which host names.** While the setting is on, the host names that tabs show
+  (with the port, where it is not the usual one) are noted per site in
+  `storage.local` (`hosts`, at most 40 per site and 500 sites). A clean passes
+  those, the domains of the site's own cookies, and the site with and without
+  `www`. A site's entry is dropped when the site has been cleaned, when a site
+  that is always kept closes, and at Firefox's start for every site that is
+  neither open nor waiting; all of it is dropped when the setting is switched
+  off.
+- **Every cookie store by name.** Local storage and IndexedDB are cleared with
+  one call per readable cookie store, so a private window is never touched.
+- **Service workers** are removed for the site's name in one call. That one
+  reaches every container and private windows too, which the dashboard and
+  the listing say.
+- **A preview stays a preview.** With automatic cleaning off, nothing is
+  cleared; the preview line says "would have been cleaned: 4 cookies and site
+  data".
 
 ## The rules
 
@@ -143,7 +237,9 @@ cleaned in all of them at once, only when it is open in none of them.
 **Private windows**: `"incognito": "not_allowed"`, so the user can not enable
 Dustpan there. It never sees private tabs, and Firefox refuses it the private
 cookie store. Firefox deletes private cookies itself when the last private
-window closes.
+window closes. One thing does reach a private window, and only with site data
+switched on: a cleaned site's service workers are removed there too (see
+[Site data](#site-data)).
 
 **Site access switched off** (about:addons, Dustpan, Permissions): every event
 checks `permissions.contains`. Without access, whatever was waiting is
@@ -159,12 +255,18 @@ nothing by itself; only tabs closed after that count.
   the "Access your data for all websites" prompt at install is unavoidable for
   a cookie cleaner. `tabs` is for the addresses of open tabs. No content
   scripts: Dustpan never reads or changes pages.
+- Optional: `browsingData`, asked for only when the user switches on the
+  clearing of site data and given back when it is switched off. It is used
+  for `browsingData.remove` with the host names of a site that is being
+  cleaned, and for nothing else.
 - `data_collection_permissions: none`, no remote code, no network requests at
   all (the only `fetch` reads the Public Suffix List from the add-on itself).
 - `storage.local` holds the settings, the keep list, the waiting list, the
   sites open last time, the container ids seen, the activity list (site and
-  count) and a total count of cleaned cookies. It never holds a cookie name or
-  value; the E2E checks that.
+  count) and a total count of cleaned cookies. Only while site data is cleaned
+  too, it also holds the host names of the sites that are open or waiting
+  (`hosts`). It never holds a cookie name or value, or anything a page stored;
+  the E2E checks that.
 
 ## Public Suffix List
 
@@ -185,10 +287,18 @@ Unicode rules converted to punycode with `URL`).
 
 ## Known limits
 
-- **Cookies only.** localStorage, IndexedDB, cache and service workers are not
-  cleaned in v0.1.0. `browsingData.remove` with `hostnames` could do part of
-  that, but such data could not be put back with Restore, so a wrong clean
-  could not be undone. Left out on purpose until that is solved.
+- **Site data has the limits Firefox sets** (see [Site data](#site-data)). The
+  HTTP cache and what a site saved with the Cache API can not be cleared for
+  one site, and stay. Storage is cleared by host name: a host of the site that
+  no tab showed while the setting was on and that no cookie names keeps its
+  local storage and IndexedDB (its service workers go). Cleaning a site also
+  clears what it stored while embedded in other sites, a kept one included,
+  and leaves what other sites stored while embedded in it. Service workers are
+  removed in private windows too. None of it can be restored, which is why it
+  is off unless the user switches it on.
+- **A site with site data but no cookies** is only known while it is open. It
+  is cleaned when its last tab closes, but the Sites list and "Clean
+  everything not kept" go by cookies and do not find it afterwards.
 - **Containers used before install**: Dustpan learns a container's cookie
   store from its tabs. Cookies in a container that has had no tab open since
   Dustpan was installed are not cleaned (and not counted by "Clean everything")
@@ -212,12 +322,13 @@ a message, so no state lives in variables:
 
 | Key | Where | Holds |
 | --- | --- | --- |
-| `settings` | local | enabled, setup done, grace, the two options |
+| `settings` | local | enabled, setup done, grace, the three options |
 | `keep` | local | `{ site: "always" \| "session" }` |
 | `pending` | local | `{ site: { due, preview, reason } }`, the waiting list; one alarm is set to the earliest `due` |
 | `open` | local | the sites in use at the last tab event |
 | `prevOpen` | local | `open` as it was when Firefox closed (read once at start) |
 | `stores` | local | container cookie store ids seen in tabs |
+| `hosts` | local | `{ site: ["host", "host:port"] }`, only while site data is cleaned too |
 | `log`, `stats` | local | activity (site and count), total cleaned |
 | `boot` | session | set once per Firefox run; empty means Firefox just started |
 | `visited` | session | per tab, the sites it has shown |
@@ -238,6 +349,7 @@ src/                      everything that ships
   app/                    dashboard (also the options page): setup, sites, activity, settings, support
   shared/psl.js           site of a host / address, from the Public Suffix List
   shared/cad.js           reading Cookie AutoDelete's exported keep list (no storage, no cookies)
+  shared/keepfile.js      Dustpan's own keep list as a file: writing, reading, what an import would do
   shared/config.js        defaults and limits
   shared/util.js          small UI helpers, the activity line, texts
   shared/base.css         colors, buttons, lists
@@ -247,7 +359,7 @@ src/                      everything that ships
   icons/icon.svg
 store-assets/listing.json AMO listing text, category, Ko-fi contributions_url
 store-assets/screenshots/ 1280x800 listing images (made by tests/screenshots.py)
-tests/                    real-Firefox E2E, suffix-list and CAD unit tests, local test server, screenshots
+tests/                    real-Firefox E2E, suffix-list, CAD and keep-file unit tests, local test server, screenshots
 tests/fixtures/           a CAD keep list and settings file, in the exact form CAD 3.8.2 writes them
 tools/release.py          build / lint / submit / status / contrib / screenshots
 ```
@@ -258,8 +370,9 @@ tools/release.py          build / lint / submit / status / contrib / screenshots
 python tools/release.py lint                 # build + web-ext lint the zip (expect 0/0/0)
 node tests/psl_test.mjs                      # suffix list: 69 cases
 node tests/cad_test.mjs                      # Cookie AutoDelete import: 52 cases
+node tests/keepfile_test.mjs                 # the keep list as a file: 41 cases
 python -m pip install selenium pillow        # once, ideally in a venv, for the tests
-python tests/e2e_firefox.py                  # all eight sessions, 245 checks, about 10 minutes
+python tests/e2e_firefox.py                  # all nine sessions, 325 checks, about 10 minutes
 python tests/e2e_firefox.py access           # one session by name
 python tests/screenshots.py                  # regenerate store screenshots
 ```
@@ -267,20 +380,26 @@ python tests/screenshots.py                  # regenerate store screenshots
 The E2E installs the extracted built zip in throwaway headless, muted Firefox
 profiles and visits pages from `tests/server.py` under made-up host names
 (`network.dns.localDomains`). The grace delay is set to 3 s (6 s in `suspend`).
-Never run it against a real profile.
+In the `data` session the test server doubles as an HTTP proxy, so the made-up
+names are sites on the usual port, which is where Firefox keeps storage by
+host name; they are declared secure (`dom.securecontext.allowlist`), so that
+service workers and the Cache API work over plain http. Never run it against
+a real profile.
 
-Result on Firefox 147.0.3 (2026-12-02, version 0.1.3): 245 of 245, plus 69 of
-69 in `psl_test.mjs` and 52 of 52 in `cad_test.mjs`.
+Result on Firefox 147.0.3 (2026-12-05, version 0.2.0): 325 of 325, plus
+69 of 69 in `psl_test.mjs`, 52 of 52 in `cad_test.mjs` and 41 of 41 in
+`keepfile_test.mjs`.
 
 | Session | Checks | What it covers |
 | --- | --- | --- |
-| `main` | 142 | Firefox's default cookie settings (Total Cookie Protection on). Manifest permissions; no tab on install. Off after install: closing a tab only logs a preview, nothing is deleted, "turn on" is refused until the setup is done. The setup: its words, open sites listed first, the summary and button count, nothing deleted when it is turned on. A site cleaned after its last tab closes, not before the delay, HttpOnly, session and domain-wide cookies included, and the server no longer sees the cookie. Keep always from one popup click, never cleaned, refused by both clean buttons. Subdomains grouped; `example.co.uk` vs `other.co.uk` and `alice.github.io` vs `bob.github.io` kept apart. A tab in another window, a tab in a container. The grace delay: reopening inside it, a full new wait after, "Not now". Restore: exact cookies back, HttpOnly too, the site knows the browser again, "Keep this site" after a restore, "Can no longer be restored" after 15 minutes, late restore refused, the memory buffer purged, the 4 MB cap. Partitioned cookies: cleaned and restored with the visited site, a tracker's own cookies apart from its partitioned ones, a kept site keeping what it embeds. Clean now (popup and dashboard) and clean everything: confirmation with the exact numbers, Cancel, Undo. Keep until Firefox closes while it stays open. Same-tab navigation both ways. Turning it off during a wait. The "restore session?" page. A tab closed by the browser itself. Going through the setup again. No cookie name or value in storage.local, the log, the popup or the dashboard. Dashboard keep list, filters, settings, activity. The thank-you card only after 1,000 cookies, "Don't ask again". Ko-fi links. The real toolbar popup. |
-| `fpi` | 12 | `privacy.firstparty.isolate` on: every cookie carries `firstPartyDomain`; an embedded widget's cookies go with the visited site; grace delay, grouping, restore with HttpOnly, keep. |
+| `main` | 143 | Firefox's default cookie settings (Total Cookie Protection on). Manifest permissions, site data off and its permission not asked for; no tab on install. Off after install: closing a tab only logs a preview, nothing is deleted, "turn on" is refused until the setup is done. The setup: its words, open sites listed first, the summary and button count, nothing deleted when it is turned on. A site cleaned after its last tab closes, not before the delay, HttpOnly, session and domain-wide cookies included, and the server no longer sees the cookie. Keep always from one popup click, never cleaned, refused by both clean buttons. Subdomains grouped; `example.co.uk` vs `other.co.uk` and `alice.github.io` vs `bob.github.io` kept apart. A tab in another window, a tab in a container. The grace delay: reopening inside it, a full new wait after, "Not now". Restore: exact cookies back, HttpOnly too, the site knows the browser again, "Keep this site" after a restore, "Can no longer be restored" after 15 minutes, late restore refused, the memory buffer purged, the 4 MB cap. Partitioned cookies: cleaned and restored with the visited site, a tracker's own cookies apart from its partitioned ones, a kept site keeping what it embeds. Clean now (popup and dashboard) and clean everything: confirmation with the exact numbers, Cancel, Undo. Keep until Firefox closes while it stays open. Same-tab navigation both ways. Turning it off during a wait. The "restore session?" page. A tab closed by the browser itself. Going through the setup again. No cookie name or value in storage.local, the log, the popup or the dashboard. Dashboard keep list, filters, settings, activity. The thank-you card only after 1,000 cookies, "Don't ask again". Ko-fi links. The real toolbar popup. |
+| `fpi` | 14 | `privacy.firstparty.isolate` on: every cookie carries `firstPartyDomain`; an embedded widget's cookies go with the visited site; grace delay, grouping, restore with HttpOnly, keep. Site data switched on: a cleaned site on a port of its own loses its local storage and IndexedDB, a kept one keeps them. |
 | `suspend` | 13 | `extensions.background.idle.timeout` 2 s, grace 6 s. The background page is seen "stopped" during the wait; the alarm wakes it and the site is cleaned on time from storage; Restore works from the stopped state; reopening wakes it and cancels the wait; what a tab has visited survives the stop. |
 | `access` | 14 | Site access switched off the way about:addons does it: noticed at once, the waiting list dropped, "!" on the button, nothing cleaned, both pages say "Paused" and why, clean buttons refuse; "Give access back" works and cleans nothing by itself; cleaning resumes for tabs closed after that. |
 | `restart` | 22 | The add-on stopped and started with Firefox's start reason (`runtime.onStartup`, empty `storage.session`). Keep until Firefox closes ends at the start (cleaned after the minute, not before half of it), unless its tab came back; keep always untouched; a tab closed just before quitting is cleaned after the start; sites that were open at the end are left alone by default and cleaned with the option on; "Not now" still works; cleaning carries on afterwards. |
 | `private` | 10 | A private window next to a normal one: Dustpan is not allowed there, sees no private tab, is refused the private store; the same site in a normal tab is cleaned while its private cookies stay; nothing about a private-only site is stored. |
-| `import` | 29 | Cookie AutoDelete's keep list. In the setup: its settings file recognised and the right file named; the preview with sites by level, the one already kept left alone, what each pattern matched, what was left out and why, and the five notes; nothing changed until Add, Cancel changes nothing; Add ticks the sites in the setup and finishing keeps their levels. Afterwards the imported sites keep their cookies (a pattern's and the greylisted one's too) while a site in no list is cleaned. From the dashboard: a site waiting to be cleaned stops waiting when an import keeps it; the same list again adds nothing; a text file and an empty export are refused; nothing of the file is stored. |
+| `import` | 46 | Cookie AutoDelete's keep list. In the setup: its settings file recognised and the right file named; the preview with sites by level, the one already kept left alone, what each pattern matched, what was left out and why, and the five notes; nothing changed until Add, Cancel changes nothing; Add ticks the sites in the setup and finishing keeps their levels. Afterwards the imported sites keep their cookies (a pattern's and the greylisted one's too) while a site in no list is cleaned. From the dashboard: a site waiting to be cleaned stops waiting when an import keeps it; the same list again adds nothing; a text file and an empty export are refused; nothing of the file is stored. Dustpan's own file: an empty keep list saves nothing; Export downloads the sites with their levels, sorted, and nothing else; importing it into a list that lost two sites adds those two and leaves a changed level alone; a file edited by hand (host names, an address, a site twice, upper case, a wrong level, a non-site) with what is added, what is there already and what is left out; an empty file, one from a newer version and one without a list of sites are refused. |
+| `data` | 60 | Site data, with the test server as a proxy. The permission is optional and not asked for at install; with the setting off a clean touches cookies only and no host name is noted. Ticking the setting (a real click) asks for the permission and deletes nothing. Then a clean takes local storage, IndexedDB and service workers along: for every host a tab showed, for a host only an embedded frame used (named by a cookie), for a site on a port of its own; a host that nothing named keeps its storage; the Cache API stays; a kept site keeps everything; the noted host names are forgotten afterwards. The activity line, "Restore cookies" and what a restore says; a site without cookies. Containers, and a container that no longer exists. A private window: its local storage, IndexedDB and cookies stay, its service workers go, as the dashboard says. Embedded content both ways. The questions of the popup and the dashboard, "Clean everything not kept", Undo for the cookies. A preview with automatic cleaning off, a site without cookies included. Keep until Firefox closes: cleaned with its site data after the next start, from the host names noted before it. Switching off gives the permission back and forgets the host names; the permission taken away in Firefox switches the setting off. Nothing a page stored ends up in Dustpan's storage. |
 | `control` | 3 | The same add-on with the Public Suffix List swapped for "the last two labels are the site": the grouping checks then fail (both `co.uk` sites become one, `github.io` users share one), which proves `main` tests the real list. |
 
 Things measured in Firefox 147 while building this:

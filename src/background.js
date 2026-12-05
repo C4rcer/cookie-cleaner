@@ -4,7 +4,7 @@
 // again for a tab event, an alarm or a message, so nothing is kept in
 // variables. What must survive lives in storage:
 //
-//   storage.local   settings, keep, pending, open, prevOpen, stores, log, stats
+//   storage.local   settings, keep, pending, open, prevOpen, stores, hosts, log, stats
 //   storage.session boot, visited, restore   (memory only, gone when Firefox closes)
 //
 // The rules, in the order they are checked before anything is deleted:
@@ -14,11 +14,13 @@
 //   4. Automatic cleaning must be switched on (otherwise it is only a preview).
 // A "site" is the registrable domain (see shared/psl.js).
 
-import { loadPsl, siteOfHost, siteOfUrl, siteOfInput, normalizeHost } from "./shared/psl.js";
+import { loadPsl, siteOfHost, siteOfUrl, siteOfInput, hostOfUrl, normalizeHost } from "./shared/psl.js";
 import { planImport, CAD_MAX_ITEMS } from "./shared/cad.js";
+import { planKeepFile, KEEP_FILE_MAX_SITES } from "./shared/keepfile.js";
 import {
   ORIGINS, DEFAULTS, GRACE_MIN, GRACE_MAX, STARTUP_DELAY_MS, RESTORE_MS, RESTORE_MAX_BYTES,
   RESTORE_MAX_ENTRIES, LOG_MAX, STORES_MAX, VISITED_MAX, KEEP_ALWAYS, KEEP_SESSION,
+  DATA_PERMISSION, HOSTS_PER_SITE, HOSTS_SITES_MAX, HOSTS_PER_CALL,
 } from "./shared/config.js";
 
 const ALARM_SWEEP = "sweep";
@@ -104,6 +106,7 @@ async function boot() {
     await local.set({ prevOpen: got.open || [], open: [...current].sort(), pending });
     await session.set({ boot: Date.now(), visited });
     await schedule(pending);
+    await syncDataSetting();
   }
   booted = true;
 }
@@ -116,11 +119,12 @@ async function boot() {
  * bounces through another site never loses its cookies. With "onNavigate" only
  * the page a tab shows now counts.
  */
-function track(tabs, visited, settings, stores) {
+function track(tabs, visited, settings, stores, hosts) {
   const openIds = new Set();
   const current = new Set();
   let visitedChanged = false;
   let storesChanged = false;
+  let hostsChanged = false;
   for (const tab of tabs) {
     const id = String(tab.id);
     openIds.add(id);
@@ -132,6 +136,7 @@ function track(tabs, visited, settings, stores) {
     const site = siteOfUrl(tab.url);
     if (!site) continue;
     current.add(site);
+    if (hosts && noteHost(hosts, site, hostOfUrl(tab.url))) hostsChanged = true;
     const list = visited[id] || (visited[id] = []);
     if (!list.includes(site)) {
       list.push(site);
@@ -150,7 +155,16 @@ function track(tabs, visited, settings, stores) {
     for (const list of Object.values(visited)) for (const site of list) inUse.add(site);
   }
   if (stores.length > STORES_MAX) stores.splice(0, stores.length - STORES_MAX);
-  return { inUse, current, visitedChanged, storesChanged };
+  if (hostsChanged) {
+    // Too many sites: the ones noted first go first, unless they are open.
+    const names = Object.keys(hosts);
+    for (let i = 0, over = names.length - HOSTS_SITES_MAX; i < names.length && over > 0; i++) {
+      if (inUse.has(names[i])) continue;
+      delete hosts[names[i]];
+      over--;
+    }
+  }
+  return { inUse, current, visitedChanged, storesChanged, hostsChanged };
 }
 
 /**
@@ -165,7 +179,7 @@ async function recompute(reason = "closed") {
   const [tabs, sess, got, access] = await Promise.all([
     liveTabs(),
     session.get("visited"),
-    local.get(["settings", "keep", "pending", "open", "stores"]),
+    local.get(["settings", "keep", "pending", "open", "stores", "hosts"]),
     hasAccess(),
   ]);
   const settings = withDefaults(got.settings);
@@ -173,11 +187,20 @@ async function recompute(reason = "closed") {
   const pending = got.pending || {};
   const visited = sess.visited || {};
   const stores = got.stores || [];
-  const { inUse, current, visitedChanged, storesChanged } = track(tabs, visited, settings, stores);
+  // Host names are only noted while site data is cleaned too: nothing else needs them.
+  const hosts = settings.siteData ? got.hosts || {} : null;
+  const tracked = track(tabs, visited, settings, stores, hosts);
+  const { inUse, current, visitedChanged, storesChanged } = tracked;
+  let hostsChanged = tracked.hostsChanged;
   const old = got.open || [];
   const now = Date.now();
   let pendingChanged = false;
   for (const site of old) {
+    // A site that is always kept is never cleaned: once it is closed, its host names are of no use.
+    if (hosts && hosts[site] && !inUse.has(site) && keep[site] === KEEP_ALWAYS) {
+      delete hosts[site];
+      hostsChanged = true;
+    }
     if (inUse.has(site) || keep[site] || !access) continue;
     pending[site] = { due: now + graceMs(settings), preview: !settings.enabled, reason };
     pendingChanged = true;
@@ -192,6 +215,7 @@ async function recompute(reason = "closed") {
   if (old.length !== inUse.size || old.some((s) => !inUse.has(s))) writes.open = [...inUse].sort();
   if (pendingChanged) writes.pending = pending;
   if (storesChanged) writes.stores = stores;
+  if (hostsChanged) writes.hosts = hosts;
   if (Object.keys(writes).length) await local.set(writes);
   if (visitedChanged) await session.set({ visited });
   if (pendingChanged) await schedule(pending);
@@ -234,8 +258,11 @@ function ownerSite(c) {
   return siteOfHost(c.domain);
 }
 
-/** Every cookie Dustpan can see, in every known cookie store, grouped by site. */
-async function cookiesBySite() {
+/**
+ * Every cookie Dustpan can see, in every known cookie store, grouped by site.
+ * The stores that could be read are added to `readable` when it is given.
+ */
+async function cookiesBySite(readable) {
   const map = new Map();
   for (const storeId of await storeIds()) {
     let all = [];
@@ -244,6 +271,7 @@ async function cookiesBySite() {
     } catch {
       continue; // a store that is gone or may not be read is left alone
     }
+    if (readable) readable.push(storeId);
     for (const c of all) {
       const site = ownerSite(c);
       if (!site) continue;
@@ -278,43 +306,167 @@ function setDetails(c) {
 }
 
 /**
- * Delete the cookies of the given sites. The caller has already checked that
+ * Delete the cookies of the given sites and, when the user asked for that,
+ * what those sites stored besides cookies. The caller has already checked that
  * each of them may be cleaned. Returns the new log entries.
  */
-async function cleanSites(list) {
+async function cleanSites(list, settings) {
   if (!list.length) return [];
-  const map = await cookiesBySite();
+  const stores = [];
+  const map = await cookiesBySite(stores);
+  const withData = !!(settings && settings.siteData) && (await dataAllowed());
   const at = Date.now();
   const entries = [];
   const buffers = [];
+  const gone = new Map();
   let total = 0;
-  for (const { site, kind } of list) {
-    const cookies = map.get(site) || [];
+  for (const { site } of list) {
     const removed = [];
-    for (const c of cookies) {
+    for (const c of map.get(site) || []) {
       try {
         if (await browser.cookies.remove(removeDetails(c))) removed.push(c);
       } catch {
         // counted as not deleted
       }
     }
-    if (!removed.length) continue;
+    gone.set(site, removed);
+  }
+  let dataOk = false;
+  if (withData) {
+    const got = await local.get("hosts");
+    const hosts = got.hosts || {};
+    dataOk = await clearSiteData(list.map((x) => x.site), map, hosts, stores);
+    // What was noted for these sites has done its work.
+    const noted = list.filter((x) => hosts[x.site]);
+    for (const x of noted) delete hosts[x.site];
+    if (noted.length) await local.set({ hosts });
+  }
+  for (const { site, kind } of list) {
+    const cookies = map.get(site) || [];
+    const removed = gone.get(site) || [];
+    // Without site data, a site that had no cookies was not touched and is not listed.
+    if (!removed.length && !withData) continue;
     const id = newId();
     const entry = { id, at, kind, site, count: removed.length };
     if (removed.length < cookies.length) entry.left = cookies.length - removed.length;
+    if (withData) entry.data = dataOk ? "cleared" : "failed";
     entries.push(entry);
-    buffers.push({ id, at, site, cookies: removed });
+    if (removed.length) buffers.push({ id, at, site, cookies: removed });
     total += removed.length;
   }
   if (entries.length) {
-    await saveRestore(buffers);
+    if (buffers.length) await saveRestore(buffers);
     await appendLog(entries);
-    const got = await local.get("stats");
-    const stats = got.stats || { cookies: 0 };
-    stats.cookies += total;
-    await local.set({ stats });
+    if (total) {
+      const got = await local.get("stats");
+      const stats = got.stats || { cookies: 0 };
+      stats.cookies += total;
+      await local.set({ stats });
+    }
   }
   return entries;
+}
+
+// -------------------------------------------------------------- site data
+// Off until the user switches it on: besides its cookies, a cleaned site then
+// also loses its local storage, its IndexedDB databases and its service
+// workers. What Firefox 147 does with browsingData.remove, as measured (the
+// README has the table):
+//   - Local storage and IndexedDB are cleared for exactly the host names that
+//     are passed, "host:port" where the port is not the usual one, and nothing
+//     below or above them. So Dustpan notes the hosts of a site while its tabs
+//     show them (storage.local "hosts") and adds what the cookies name.
+//   - With a cookie store named, private windows are left alone; without one,
+//     their IndexedDB is cleared too. So every known store is named, one call
+//     for each.
+//   - Service workers are removed for a name and everything below it, in every
+//     container and in private windows. No store can be named for them.
+//   - The Cache API and the HTTP cache can not be cleared for one site.
+// Nothing of this can be put back: Restore is for cookies.
+
+async function dataAllowed() {
+  if (!browser.browsingData) return false;
+  try {
+    return await browser.permissions.contains(DATA_PERMISSION);
+  } catch {
+    return false;
+  }
+}
+
+/** Firefox can take the permission away in its add-on settings: the setting follows. */
+async function syncDataSetting() {
+  const got = await local.get("settings");
+  const settings = withDefaults(got.settings);
+  if (!settings.siteData || (await dataAllowed())) return;
+  settings.siteData = false;
+  await local.set({ settings });
+  await local.remove("hosts");
+}
+
+/** A host name the way browsingData accepts it: Firefox refuses the whole call for one that fails this. */
+function validHostName(h) {
+  try {
+    return new URL("http://" + h).host === h;
+  } catch {
+    return false;
+  }
+}
+
+const bracketed = (h) => (h.includes(":") && !h.startsWith("[") ? `[${h}]` : h); // an IPv6 address
+
+function noteHost(hosts, site, host) {
+  if (!host) return false;
+  const list = hosts[site] || (hosts[site] = []);
+  if (list.includes(host)) return false;
+  list.push(host);
+  if (list.length > HOSTS_PER_SITE) list.shift();
+  return true;
+}
+
+/**
+ * The host names of a site that may hold storage: the site itself, www, what
+ * its tabs showed and what its own cookies name. Cookies that Firefox keeps
+ * under this site for embedded content name other sites' hosts: those are left
+ * out, because clearing by host name would clear them everywhere.
+ */
+function hostsOf(site, cookies, hosts) {
+  const names = new Set([bracketed(site), "www." + site, ...((hosts && hosts[site]) || [])]);
+  for (const c of cookies) {
+    const h = normalizeHost(c.domain);
+    if (h && siteOfHost(h) === site) names.add(bracketed(h));
+  }
+  return [...names].filter(validHostName);
+}
+
+/**
+ * Clear what the given sites stored besides cookies. `cookies` is the map of
+ * cookiesBySite from before they were deleted, `stores` the cookie stores that
+ * could be read. True when Firefox reported no failure.
+ */
+async function clearSiteData(sites, cookies, hosts, stores) {
+  const names = [];
+  for (const site of sites) names.push(...hostsOf(site, cookies.get(site) || [], hosts));
+  let ok = true;
+  for (let i = 0; i < names.length; i += HOSTS_PER_CALL) {
+    const hostnames = names.slice(i, i + HOSTS_PER_CALL);
+    for (const cookieStoreId of stores) {
+      try {
+        await browser.browsingData.remove({ hostnames, cookieStoreId }, { localStorage: true, indexedDB: true });
+      } catch (e) {
+        // A container that was deleted meanwhile took its storage with it: that is no failure.
+        if (!/invalid cookie ?store ?id/i.test(String(e && e.message))) ok = false;
+      }
+    }
+  }
+  const roots = sites.map(bracketed).filter(validHostName);
+  for (let i = 0; i < roots.length; i += HOSTS_PER_CALL) {
+    try {
+      await browser.browsingData.remove({ hostnames: roots.slice(i, i + HOSTS_PER_CALL) }, { serviceWorkers: true });
+    } catch {
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 /** The log holds the site and a number. Never a cookie's name or value. */
@@ -396,7 +548,7 @@ async function restoreEntries(ids) {
       entry.restored = set;
       entry.restoredAt = now;
     }
-    results.push({ id, ok: true, site: e.site, set, of: e.cookies.length });
+    results.push({ id, ok: true, site: e.site, set, of: e.cookies.length, data: !!(entry && entry.data === "cleared") });
   }
   await session.set({ restore: list });
   await local.set({ pending, log });
@@ -435,12 +587,15 @@ async function runDue() {
     if (p.preview) preview.push(site);
     else if (settings.enabled) clean.push({ site, kind: p.reason === "session" || p.reason === "quit" ? "start" : "auto" });
   }
-  await cleanSites(clean);
+  await cleanSites(clean, settings);
   if (preview.length) {
     const map = await cookiesBySite();
+    // What a real clean would have listed: with site data on, a site without cookies too.
+    const withData = !!settings.siteData && (await dataAllowed());
     const entries = preview
       .map((site) => ({ id: newId(), at: now, kind: "preview", site, count: (map.get(site) || []).length }))
-      .filter((e) => e.count > 0);
+      .filter((e) => e.count > 0 || withData);
+    if (withData) for (const e of entries) e.data = "preview";
     if (entries.length) await appendLog(entries);
   }
   await local.set({ pending });
@@ -473,6 +628,18 @@ async function onBrowserStart() {
   await local.set({ pending });
   await local.remove("prevOpen");
   await schedule(pending);
+  await syncDataSetting();
+  const noted = (await local.get("hosts")).hosts;
+  if (noted) {
+    // Host names are kept for what is still to be cleaned, and no longer.
+    let dropped = false;
+    for (const site of Object.keys(noted)) {
+      if (open.has(site) || pending[site]) continue;
+      delete noted[site];
+      dropped = true;
+    }
+    if (dropped) await local.set({ hosts: noted });
+  }
 }
 
 // ------------------------------------------------------- toolbar button
@@ -631,8 +798,12 @@ async function handle(msg) {
       return { ok: true, site };
     }
     case "import:plan": {
-      // What importing Cookie AutoDelete's list would do. Changes nothing.
+      // What importing a keep list would do: Dustpan's own file, or Cookie AutoDelete's. Changes nothing.
       const r = await recompute();
+      if (Array.isArray(msg.own)) {
+        const entries = msg.own.slice(0, KEEP_FILE_MAX_SITES).filter((e) => Array.isArray(e) && typeof e[0] === "string");
+        return { ok: true, plan: planKeepFile(entries, { siteOf: siteOfInput, normalize: normalizeHost, keep: r.keep }) };
+      }
       const items = (Array.isArray(msg.items) ? msg.items : []).slice(0, CAD_MAX_ITEMS).filter((i) => i && typeof i.text === "string");
       const plan = planImport(items, { siteOf: siteOfHost, hosts: await knownHosts(r), keep: r.keep });
       return { ok: true, plan };
@@ -649,6 +820,11 @@ async function handle(msg) {
       }
       if ("onNavigate" in p) settings.onNavigate = !!p.onNavigate;
       if ("cleanOpenAtQuit" in p) settings.cleanOpenAtQuit = !!p.cleanOpenAtQuit;
+      if ("siteData" in p) {
+        // Only with Firefox's permission, which the settings page asks for on the click.
+        settings.siteData = !!p.siteData && (await dataAllowed());
+        if (!settings.siteData) await local.remove("hosts");
+      }
       await local.set({ settings });
       await recompute();
       return { ok: true, settings };
@@ -668,7 +844,7 @@ async function handle(msg) {
       const site = siteOfHost(msg.site);
       if (!r.access) return { ok: false, reason: "access" };
       if (!site || r.keep[site]) return { ok: false, reason: "kept" };
-      const entries = await cleanSites([{ site, kind: "manual" }]);
+      const entries = await cleanSites([{ site, kind: "manual" }], r.settings);
       delete r.pending[site];
       await local.set({ pending: r.pending });
       await schedule(r.pending);
@@ -679,7 +855,7 @@ async function handle(msg) {
       if (!r.access) return { ok: false, reason: "access" };
       // Only what the user confirmed, and of that only what is still neither open nor kept.
       const list = (msg.sites || []).map((s) => siteOfHost(s)).filter((s) => s && !r.keep[s] && !r.inUse.has(s));
-      const entries = await cleanSites(list.map((site) => ({ site, kind: "manual" })));
+      const entries = await cleanSites(list.map((site) => ({ site, kind: "manual" })), r.settings);
       for (const site of list) delete r.pending[site];
       await local.set({ pending: r.pending });
       await schedule(r.pending);
@@ -763,7 +939,10 @@ browser.runtime.onInstalled.addListener(() => {
 });
 
 function accessChanged() {
-  queue(async () => paintAll(await recompute()));
+  queue(async () => {
+    await syncDataSetting();
+    await paintAll(await recompute());
+  });
 }
 browser.permissions.onAdded.addListener(accessChanged);
 browser.permissions.onRemoved.addListener(accessChanged);

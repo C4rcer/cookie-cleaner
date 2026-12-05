@@ -42,6 +42,7 @@
           <li><strong>What it never touches.</strong> A site that is still open in any tab, window or container, and any site on your keep list.</li>
           <li><strong>A mistake can be undone.</strong> For <span data-restore-min>15</span> minutes after a clean, Restore puts the cookies back. After that they are gone for good.</li>
           <li><strong>Nothing is deleted when you turn it on.</strong> Cleaning starts with the next tab you close.</li>
+          <li id="setupData" hidden><strong>Site data goes too.</strong> You switched on &ldquo;Also clear what a site stored besides cookies&rdquo; under Settings. A cleaned site loses its local storage, its IndexedDB databases and its service workers as well, and Restore does not bring those back.</li>
         </ul>
         <div class="row">
           <button id="toStep2" class="btn primary" type="button">Choose the sites to keep</button>
@@ -52,7 +53,7 @@
         <p class="step">Step 2 of 2</p>
         <h2>Which sites do you want to stay signed in to?</h2>
         <p class="muted">Tick them. Every other site is signed out after you close it. You can change this list at any time.</p>
-        <p class="import-hint muted">Coming from Cookie AutoDelete? <button id="setupImport" class="link-btn" type="button">Import its keep list</button> and its sites are ticked for you.</p>
+        <p class="import-hint muted">Coming from Cookie AutoDelete, or from Dustpan in another Firefox? <button id="setupImport" class="link-btn" type="button">Import the keep list</button> and its sites are ticked for you.</p>
         <div id="importSlotSetup"></div>
         <input id="setupFilter" type="search" placeholder="Find a site" aria-label="Find a site">
         <div id="openGroup">
@@ -99,9 +100,11 @@
         <span id="addMsg" class="muted"></span>
       </form>
       <div class="row import-row">
-        <button id="importBtn" class="btn" type="button">Import from Cookie AutoDelete</button>
-        <span class="muted small-text">Its keep list, as saved with Export Expressions on its List of Expressions page.</span>
+        <button id="exportBtn" class="btn" type="button">Export keep list</button>
+        <button id="importBtn" class="btn" type="button">Import a keep list</button>
+        <span id="exportMsg" class="muted small-text" role="status"></span>
       </div>
+      <p class="muted small-text import-help">Export saves your keep list as a file, for a backup or for another Firefox. Import takes such a file, or the keep list of Cookie AutoDelete (Export Expressions on its List of Expressions page). An import only adds sites, and nothing is changed until you have seen what it would add.</p>
       <div id="importSlotSites">
         <div id="importBox" class="import-box" hidden>
           <p id="importHead" class="import-head"></p>
@@ -155,6 +158,11 @@
         <label class="check"><input type="checkbox" id="cleanOpenAtQuit"> When Firefox starts, clean the sites that were still open when it closed</label>
         <p class="muted">Off: closing Firefox with tabs open cleans nothing. On: about a minute after Firefox starts, those sites are cleaned, unless their tabs came back or you keep them.</p>
       </div>
+      <div class="setting">
+        <label class="check"><input type="checkbox" id="siteData"> Also clear what a site stored besides cookies</label>
+        <p class="muted">Off: only cookies are deleted. On: a cleaned site also loses its local storage, its IndexedDB databases and its service workers. Many sites keep sign-ins, drafts and offline data there. <strong>This part can not be undone:</strong> Restore only puts cookies back. When you switch it on, Firefox asks you to let Dustpan clear browsing data.</p>
+        <p id="siteDataMsg" class="notice-line" role="status" hidden></p>
+      </div>
     </section>
 
     <section id="about" class="card">
@@ -164,9 +172,11 @@
         <li><strong>Kept until Firefox closes.</strong> The site stays signed in while Firefox is open and is cleaned about a minute after the next start, unless it is open again by then.</li>
         <li><strong>Embedded content.</strong> Cookies that Firefox stores for a site's embedded content (Total Cookie Protection) belong to the site you visited, and are kept or cleaned together with it.</li>
         <li><strong>Containers.</strong> A site is cleaned in all containers at once, and only when it is open in none of them.</li>
-        <li><strong>Private windows.</strong> Dustpan does not run there. Firefox deletes private cookies itself when the last private window closes.</li>
+        <li><strong>Private windows.</strong> Dustpan does not run there. Firefox deletes private cookies itself when the last private window closes. One thing reaches them when site data is cleared: Firefox removes a site's service workers everywhere at once, private windows included.</li>
         <li><strong>Moving from Cookie AutoDelete.</strong> Its keep list can be imported under Sites. Its whitelist becomes "keep always", its greylist "keep until Firefox closes". Nothing is changed until you have seen the list and confirmed it.</li>
-        <li><strong>Cookies only.</strong> Other things a site may store in your browser, such as local storage, are not touched in this version.</li>
+        <li><strong>Your keep list as a file.</strong> Export under Sites saves it. Import adds the sites of such a file to the list in this Firefox: a site that is on your list already stays as it is, and nothing is removed.</li>
+        <li><strong>Site data.</strong> Dustpan deletes cookies only, unless you switch on &ldquo;Also clear what a site stored besides cookies&rdquo; under Settings. A cleaned site then also loses its local storage, its IndexedDB databases and its service workers, for good. Firefox gives an add-on no way to clear one site's cache, or the files a site saved with the Cache API, so those stay. &ldquo;Clear cookies and site data&rdquo; in Firefox's own settings removes them.</li>
+        <li><strong>Site data goes by host name.</strong> That is how Firefox clears it. Dustpan clears the host names it knows for a site: the ones its tabs showed while the setting was on, the ones its cookies name, and the site with and without www. Cleaning a site also clears what it stored while embedded in other sites, and leaves what other sites stored while embedded in it. While the setting is on, Dustpan notes the host names of the sites you have open and forgets them when the site has been cleaned. A site that has no cookies is cleaned when you close it like any other, but the Sites list and &ldquo;Clean everything not kept&rdquo; go by cookies and do not find it afterwards.</li>
         <li><strong>On your device.</strong> Dustpan sends nothing anywhere. The keep list, the settings and the activity list stay in this Firefox.</li>
       </ul>
     </section>

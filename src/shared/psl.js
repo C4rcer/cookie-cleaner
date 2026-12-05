@@ -103,24 +103,40 @@ export function siteOfHost(host) {
 }
 
 /**
- * The site a tab address belongs to, or "" when the page is not a website
- * (about:, moz-extension:, file: and so on). Reader view and view-source of a
- * page count as that page's site, so the site stays "open".
+ * The web address a tab address stands for, or null when the page is not a
+ * website (about:, moz-extension:, file: and so on). Reader view and
+ * view-source of a page count as that page, so its site stays "open".
  */
-export function siteOfUrl(url, depth = 0) {
-  if (!url || depth > 3) return "";
+function webUrl(url, depth = 0) {
+  if (!url || depth > 3) return null;
   const s = String(url);
-  if (s.startsWith("view-source:")) return siteOfUrl(s.slice("view-source:".length), depth + 1);
-  if (s.startsWith("blob:")) return siteOfUrl(s.slice("blob:".length), depth + 1);
+  if (s.startsWith("view-source:")) return webUrl(s.slice("view-source:".length), depth + 1);
+  if (s.startsWith("blob:")) return webUrl(s.slice("blob:".length), depth + 1);
   let u;
   try {
     u = new URL(s);
   } catch {
-    return "";
+    return null;
   }
-  if (u.protocol === "about:" && u.pathname === "reader") return siteOfUrl(u.searchParams.get("url"), depth + 1);
-  if (u.protocol !== "http:" && u.protocol !== "https:") return "";
-  return siteOfHost(u.hostname);
+  if (u.protocol === "about:" && u.pathname === "reader") return webUrl(u.searchParams.get("url"), depth + 1);
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  return u;
+}
+
+/** The site a tab address belongs to, or "" when the page is not a website. */
+export function siteOfUrl(url) {
+  const u = webUrl(url);
+  return u ? siteOfHost(u.hostname) : "";
+}
+
+/**
+ * The host of a tab address, the way Firefox names the place where that page
+ * keeps its storage: lower case, with the port when it is not the usual one
+ * ("mail.example.com", "localhost:3000"). "" when the page is not a website.
+ */
+export function hostOfUrl(url) {
+  const u = webUrl(url);
+  return u ? u.host : "";
 }
 
 /** What the user typed in "add a site": an address or a host name. Returns the site or "". */

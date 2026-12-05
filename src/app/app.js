@@ -1,11 +1,12 @@
 import { wireSupportLinks } from "../shared/support.js";
 import { renderMoreAddons } from "../shared/more-addons.js";
-import { GRACE_CHOICES, graceLabel, KEEP_ALWAYS, KEEP_SESSION } from "../shared/config.js";
+import { GRACE_CHOICES, graceLabel, KEEP_ALWAYS, KEEP_SESSION, DATA_PERMISSION } from "../shared/config.js";
 import {
   $, el, send, cookieCount, siteCount, until, debounce, logItem, requestAccess, cleanedText, restoredText, RESTORE_MINUTES,
-  keepLabel,
+  keepLabel, cleanQuestion, sweepQuestion,
 } from "../shared/util.js";
 import { readCadExport, CAD_MAX_BYTES } from "../shared/cad.js";
+import { makeKeepFile, readKeepFile } from "../shared/keepfile.js";
 
 const ROWS = 100;
 let state = null;
@@ -38,11 +39,12 @@ function notice(text, actions = []) {
 }
 
 function undoButton(entries) {
-  if (!entries.length) return [];
+  const back = entries.filter((e) => e.count > 0); // cookies can be put back, site data can not
+  if (!back.length) return [];
   return [el("button", {
     class: "btn small", type: "button", id: "undo",
-    onclick: () => restore(entries.map((e) => e.id)),
-  }, "Undo")];
+    onclick: () => restore(back.map((e) => e.id)),
+  }, back.some((e) => e.data === "cleared") ? "Undo: put the cookies back" : "Undo")];
 }
 
 async function restore(ids) {
@@ -142,6 +144,7 @@ function setupSites() {
 function drawSetup() {
   if ($("#setup").hidden) return;
   for (const node of document.querySelectorAll("[data-grace]")) node.textContent = graceLabel(state.settings.graceSec);
+  $("#setupData").hidden = !state.settings.siteData;
   const q = $("#setupFilter").value.trim().toLowerCase();
   const all = setupSites().filter((s) => !q || s.site.includes(q));
   const byCount = (a, b) => b.count - a.count || a.site.localeCompare(b.site);
@@ -204,7 +207,9 @@ function siteRow(s, now) {
   if (s.open) status = el("span", { class: "tag ok" }, "Open");
   else if (s.due) status = el("span", { class: "tag warn", dataset: { due: String(s.due) } }, `${state.settings.enabled ? "Cleaning" : "Preview"} ${until(s.due, now)}`);
   else status = el("span", { class: "muted" }, "Not open");
-  const canClean = !s.keep && s.count > 0 && state.access;
+  // With site data switched on there is something to clean even where there are no cookies.
+  const canClean = !s.keep && state.access && (s.count > 0 || state.settings.siteData);
+  const q = cleanQuestion(s.site, s.count, state.settings.siteData, s.open);
   return el("tr", { dataset: { site: s.site, keep: s.keep || "", open: s.open ? "1" : "0" } },
     el("td", { class: "site" }, s.site),
     el("td", { class: "num" }, s.count ? s.count.toLocaleString("en") : "0"),
@@ -212,14 +217,11 @@ function siteRow(s, now) {
     el("td", {}, select),
     el("td", {}, canClean ? el("button", {
       class: "btn small danger", type: "button", dataset: { act: "clean" },
-      onclick: () => ask(
-        `Delete ${cookieCount(s.count)} for ${s.site} now? You will be signed out of it.${s.open ? " It is open in a tab right now." : ""}`,
-        `Delete ${cookieCount(s.count)}`,
-        async () => {
-          const res = await send("clean:site", { site: s.site });
-          const entries = (res && res.entries) || [];
-          notice(res && res.ok ? cleanedText(entries, s.site) : "Nothing was deleted.", undoButton(entries));
-        }),
+      onclick: () => ask(q.text, q.yes, async () => {
+        const res = await send("clean:site", { site: s.site });
+        const entries = (res && res.entries) || [];
+        notice(res && res.ok ? cleanedText(entries, s.site) : "Nothing was deleted.", undoButton(entries));
+      }),
     }, "Clean now") : null));
 }
 
@@ -243,18 +245,38 @@ function drawSites() {
     : "Nothing to clean: every site with cookies is open or kept.";
 }
 
-// ------------------------------------------------------------ import from Cookie AutoDelete
-// The file is read here, the background says what importing it would do, and
-// nothing is changed until the user has seen that and clicked Add.
+// ------------------------------------------------------------ the keep list as a file
+// Export saves Dustpan's own list. Import takes such a file or the keep list of
+// Cookie AutoDelete: the file is read here, the background says what importing
+// it would do, and nothing is changed until the user has seen that and clicked Add.
 
 let importPlan = null;   // { file, plan } while a preview is showing
 let importFrom = "sites"; // where the panel shows: "sites" or "setup"
 
+function exportKeepList() {
+  const keep = Object.fromEntries(overview.sites.filter((s) => s.keep).map((s) => [s.site, s.keep]));
+  const file = makeKeepFile(keep);
+  if (!file.count) {
+    $("#exportMsg").textContent = "Your keep list is empty, so there is nothing to export.";
+    return;
+  }
+  const a = el("a", { href: URL.createObjectURL(new Blob([file.text], { type: "application/json" })), download: file.name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  $("#exportMsg").textContent = `Exported ${siteCount(file.count)} as ${file.name}.`;
+}
+
 const HOW_TO_EXPORT = "In Cookie AutoDelete's settings, open List of Expressions and click Export Expressions. "
   + "The file it saves is called CAD_Expressions_ followed by a date.";
+const NOT_A_LIST = "This file is not a keep list Dustpan can read. It takes a list saved here with Export keep list, or the keep list of Cookie AutoDelete. ";
 const READ_ERRORS = {
-  json: `This file is not a Cookie AutoDelete keep list. ${HOW_TO_EXPORT}`,
-  shape: `This file is not a Cookie AutoDelete keep list. ${HOW_TO_EXPORT}`,
+  json: NOT_A_LIST + HOW_TO_EXPORT,
+  shape: NOT_A_LIST + HOW_TO_EXPORT,
+  ownShape: "This Dustpan keep list can not be read: there is no list of sites in it. Nothing was changed.",
+  ownEmpty: "This Dustpan keep list is empty: there are no sites in it.",
+  ownNewer: "This keep list was saved by a newer version of Dustpan than this one. Update Dustpan and import it again. Nothing was changed.",
   settings: "This is Cookie AutoDelete's settings file, which has no sites in it. Its keep list is saved separately: "
     + "in its settings, open List of Expressions and click Export Expressions. That file is called CAD_Expressions_ followed by a date.",
   empty: "This Cookie AutoDelete keep list is empty: there are no sites in it.",
@@ -269,6 +291,7 @@ const WHY = {
   nomatch: "a pattern that matches none of the sites in this Firefox right now",
   unsupported: "an IPv6 address range, which Dustpan can not read",
   invalid: "not an address Dustpan can read",
+  level: "neither kept always nor kept until Firefox closes",
 };
 
 function openImport(from) {
@@ -322,9 +345,10 @@ function drawPlan(file, plan) {
   $("#importHead").textContent = `From ${file}`;
   let text;
   if (plan.add.length) {
+    // plan.own: a list saved by Dustpan itself. Otherwise it is Cookie AutoDelete's, with its own names for the two levels.
     const parts = [];
-    if (always.length) parts.push(`${siteCount(always.length)} kept always (from its whitelist)`);
-    if (session.length) parts.push(`${siteCount(session.length)} kept until Firefox closes (from its greylist)`);
+    if (always.length) parts.push(`${siteCount(always.length)} kept always${plan.own ? "" : " (from its whitelist)"}`);
+    if (session.length) parts.push(`${siteCount(session.length)} kept until Firefox closes${plan.own ? "" : " (from its greylist)"}`);
     text = `${siteCount(plan.add.length)} will be added to your keep list: ${parts.join(" and ")}. Nothing is changed until you click Add.`;
   } else if (plan.already.length) {
     text = "Nothing new to add: every site in this list is on your keep list already.";
@@ -355,7 +379,9 @@ function drawPlan(file, plan) {
 
   const notes = [];
   if (plan.add.length && plan.wider) {
-    notes.push("Dustpan keeps whole sites. An entry for mail.example.com, or for example.com alone, keeps everything under example.com.");
+    notes.push(plan.own
+      ? "Dustpan keeps whole sites. An entry for mail.example.com keeps everything under example.com."
+      : "Dustpan keeps whole sites. An entry for mail.example.com, or for example.com alone, keeps everything under example.com.");
   }
   if (plan.patterns.length) {
     notes.push("A pattern becomes the sites it matches now, among those this Firefox has cookies or tabs for. A site that matches it later is not kept by itself: add it when you meet it.");
@@ -367,7 +393,8 @@ function drawPlan(file, plan) {
     notes.push("Dustpan's keep list holds in every container, so the sites from Cookie AutoDelete's container lists are kept everywhere.");
   }
   if (session.length) {
-    notes.push("Kept until Firefox closes: the site stays signed in while Firefox is open and is cleaned about a minute after the next start, like a greylisted site in Cookie AutoDelete.");
+    notes.push("Kept until Firefox closes: the site stays signed in while Firefox is open and is cleaned about a minute after the next start"
+      + (plan.own ? "." : ", like a greylisted site in Cookie AutoDelete."));
   }
   $("#importNotes").replaceChildren(...notes.map((n) => el("li", {}, n)));
 
@@ -387,11 +414,20 @@ async function importFile(file) {
   } catch {
     return importMessage(head, READ_ERRORS.read);
   }
-  const got = readCadExport(text);
-  if (!got.ok) return importMessage(head, READ_ERRORS[got.reason] || READ_ERRORS.shape);
+  // Dustpan's own file says what it is. Anything else is read as Cookie AutoDelete's.
+  const own = readKeepFile(text);
+  let query;
+  if (own) {
+    if (!own.ok) return importMessage(head, READ_ERRORS[{ empty: "ownEmpty", newer: "ownNewer" }[own.reason] || "ownShape"]);
+    query = { own: own.entries };
+  } else {
+    const got = readCadExport(text);
+    if (!got.ok) return importMessage(head, READ_ERRORS[got.reason] || READ_ERRORS.shape);
+    query = { items: got.items };
+  }
   let res = null;
   try {
-    res = await send("import:plan", { items: got.items });
+    res = await send("import:plan", query);
   } catch {
     res = null;
   }
@@ -434,6 +470,47 @@ function drawSettings() {
   }
   $("#onNavigate").checked = s.onNavigate;
   $("#cleanOpenAtQuit").checked = s.cleanOpenAtQuit;
+  $("#siteData").checked = s.siteData;
+}
+
+/**
+ * Site data is cleared with a permission Firefox is only asked for here, on
+ * the click that switches the setting on, and that is given back when it is
+ * switched off.
+ */
+async function setSiteData() {
+  const box = $("#siteData");
+  const msg = $("#siteDataMsg");
+  const say = (text) => {
+    msg.textContent = text;
+    msg.hidden = false;
+  };
+  msg.hidden = true;
+  if (box.checked) {
+    let allowed = false;
+    try {
+      allowed = await browser.permissions.request(DATA_PERMISSION);
+    } catch {
+      allowed = false;
+    }
+    const res = allowed ? await send("settings:set", { patch: { siteData: true } }) : null;
+    if (res && res.settings && res.settings.siteData) {
+      say("On. From now on a cleaned site loses what it stored besides cookies too. Nothing was deleted just now.");
+    } else {
+      box.checked = false;
+      say(allowed ? "Firefox gave the permission, but the setting could not be switched on. Only cookies are deleted."
+        : "Firefox did not give the permission, so nothing was changed. Only cookies are deleted.");
+    }
+  } else {
+    await send("settings:set", { patch: { siteData: false } });
+    try {
+      await browser.permissions.remove(DATA_PERMISSION);
+    } catch {
+      // Firefox keeps it: the setting is off all the same.
+    }
+    say("Off. Only cookies are deleted from now on, and the permission has been given back.");
+  }
+  refresh();
 }
 
 // ------------------------------------------------------------ refresh
@@ -483,14 +560,13 @@ $("#setupFinish").addEventListener("click", finishSetup);
 $("#setupFilter").addEventListener("input", drawSetup);
 
 $("#cleanAll").addEventListener("click", () => {
-  const { sites, cookies, open, kept } = state.sweep;
-  const what = `${cookieCount(cookies)} from ${siteCount(sites.length)}`;
-  ask(`Delete ${what}? You will be signed out of them. Sites with an open tab (${open}) and sites on your keep list (${kept}) are left alone.`,
-    `Delete ${what}`, async () => {
-      const res = await send("clean:all", { sites });
-      const entries = (res && res.entries) || [];
-      notice(res && res.ok ? cleanedText(entries) : "Nothing was deleted.", undoButton(entries));
-    });
+  const { sites } = state.sweep;
+  const q = sweepQuestion(state.sweep, state.settings.siteData);
+  ask(q.text, q.yes, async () => {
+    const res = await send("clean:all", { sites });
+    const entries = (res && res.entries) || [];
+    notice(res && res.ok ? cleanedText(entries) : "Nothing was deleted.", undoButton(entries));
+  });
 });
 $("#confirmYes").addEventListener("click", async () => {
   const action = confirmAction;
@@ -513,7 +589,11 @@ $("#addForm").addEventListener("submit", async (e) => {
   refresh();
 });
 
-$("#importBtn").addEventListener("click", () => openImport("sites"));
+$("#exportBtn").addEventListener("click", exportKeepList);
+$("#importBtn").addEventListener("click", () => {
+  $("#exportMsg").textContent = "";
+  openImport("sites");
+});
 $("#setupImport").addEventListener("click", () => openImport("setup"));
 $("#importFile").addEventListener("change", () => {
   const file = $("#importFile").files[0];
@@ -544,6 +624,7 @@ $("#grace").addEventListener("change", async () => {
   await send("settings:set", { patch: { graceSec: Number($("#grace").value) } });
   refresh();
 });
+$("#siteData").addEventListener("change", setSiteData);
 for (const key of ["onNavigate", "cleanOpenAtQuit"]) {
   $("#" + key).addEventListener("change", async () => {
     await send("settings:set", { patch: { [key]: $("#" + key).checked } });

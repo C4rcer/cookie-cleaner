@@ -2,7 +2,7 @@
 
   python -m pip install selenium pillow      (once, ideally in a venv)
   python tools/release.py build
-  python tests/e2e_firefox.py [main] [fpi] [suspend] [access] [restart] [private] [control] [import]
+  python tests/e2e_firefox.py [main] [fpi] [suspend] [access] [restart] [private] [control] [import] [data]
 
 Installs the built zip (extracted, by path) as a temporary add-on in throwaway
 profiles and visits pages served by tests/server.py under made-up host names
@@ -22,7 +22,12 @@ Sessions (all run when none is named):
            does it: keep until Firefox closes, tabs that were open at the end
   private  a private window next to a normal one
   import   a keep list exported from Cookie AutoDelete, imported in the setup
-           and in the dashboard
+           and in the dashboard; Dustpan's own keep list saved as a file and
+           imported again
+  data     what a site stores besides cookies: untouched as installed; with
+           the setting switched on, local storage, IndexedDB and service
+           workers go with the cookies (every host of the site, containers,
+           a port), and what Firefox does not let an add-on clear stays
   control  the same add-on with the suffix list swapped for a guess based on
            dots: the grouping checks of "main" then fail, which proves they
            test the real thing
@@ -80,8 +85,8 @@ def last_log(fx, site):
     return entries[-1] if entries else None
 
 
-def start(unpacked, prefs=None, grace=G):
-    fx = Fx(unpacked, HOSTS, prefs)
+def start(unpacked, prefs=None, grace=G, download_dir=None):
+    fx = Fx(unpacked, HOSTS, prefs, download_dir)
     st.reset()
     fx.grace(grace)
     return fx
@@ -99,15 +104,17 @@ def session_main(unpacked):
     try:
         # ---- install
         man = json.loads((unpacked / "manifest.json").read_text(encoding="utf-8"))
-        check("manifest: only cookies, tabs, storage, alarms and site access",
+        check("manifest: only cookies, tabs, storage, alarms and site access; clearing site data is asked for later, if at all",
               sorted(man["permissions"]) == ["alarms", "cookies", "storage", "tabs"] and man["host_permissions"] == ["*://*/*"]
-              and "optional_permissions" not in man and man["incognito"] == "not_allowed", man)
+              and man.get("optional_permissions") == ["browsingData"] and man["incognito"] == "not_allowed", man)
         check("manifest: no data collection, non-persistent background page",
               man["browser_specific_settings"]["gecko"]["data_collection_permissions"] == {"required": ["none"]}
               and man["background"] == {"scripts": ["background.js"], "type": "module"}, man)
         check("install opens no tab and no window", fx.handles_after_install == 1, fx.handles_after_install)
         check("fresh install: automatic cleaning is off", fx.state()["settings"]["enabled"] is False and fx.state()["settings"]["setupDone"] is False)
         check("site access is granted at install", fx.access() is True)
+        check("fresh install: site data is not cleaned, and Firefox has not been asked for the permission to",
+              fx.state()["settings"]["siteData"] is False and fx.may_clear_data() is False and "hosts" not in fx.store(None))
 
         # ---- off: nothing is deleted, only a preview is logged
         t = fx.open(u("mail.example.com", "/?d=example.com"))
@@ -685,6 +692,23 @@ def session_fpi(unpacked):
         check("first-party isolation: a kept site is never cleaned", snap(fx, "kept.test") == kept and len(kept) == 3)
         check("first-party isolation: the cookies restored for top.test are still there (nothing cleans a restored site behind your back)",
               len([c for c in fx.jar() if c["firstPartyDomain"] == "top.test"]) == 3)
+
+        # ---- what a site stores besides cookies, with first-party isolation on. These hosts are plain
+        # http on a port of their own: local storage and IndexedDB work there, service workers do not.
+        fx.open_app("#settings")
+        fx.click("#siteData")
+        on = wait(lambda: fx.settings().get("siteData") is True, 5)
+        basic, kept_host = f"www.basic.test:{PORT}", f"www.kept.test:{PORT}"
+        wrote = put(fx, basic, "FPI")
+        e = cleaned_with_data(fx, "basic.test") or {}
+        seen = look(fx, basic)
+        check("first-party isolation: with site data switched on, a cleaned site loses its local storage and IndexedDB with its cookies",
+              bool(on) and (wrote["ls"], wrote["idb"]) == ("FPI", "FPI") and e.get("count") == 3 and fx.names("basic.test") == []
+              and (seen["ls"], seen["idb"]) == (None, None), (on, wrote, e, seen))
+        put(fx, kept_host, "KEPT")
+        settle(fx, 1)
+        still = look(fx, kept_host)
+        check("first-party isolation: a kept site keeps them", (still["ls"], still["idb"]) == ("KEPT", "KEPT") and len(fx.names("kept.test")) == 3, still)
     finally:
         fx.quit()
 
@@ -975,9 +999,14 @@ def import_groups(fx):
 
 def session_import(unpacked):
     """Moving from Cookie AutoDelete: its exported keep list, imported in the setup and in the dashboard."""
-    fx = start(unpacked)
+    downloads = Path(tempfile.mkdtemp(prefix="dustpan-dl-"))
+    fx = start(unpacked, download_dir=downloads)
     tmp = Path(tempfile.mkdtemp(prefix="dustpan-cad-"))
     try:
+        fx.open_app()
+        fx.click("#exportBtn")
+        check("an empty keep list: Export says so and saves nothing",
+              fx.xtext("#exportMsg") == "Your keep list is empty, so there is nothing to export." and list(downloads.iterdir()) == [], fx.xtext("#exportMsg"))
         added = {"alice.github.io": "session", "cadbox.test": "always", "cadcomma1.test": "always", "cadcomma2.test": "always",
                  "cadglob1.test": "always", "cadglob2.test": "always", "cadpart.test": "always", "cadrx.test": "always",
                  "example.co.uk": "always", "example.com": "always"}
@@ -990,8 +1019,9 @@ def session_import(unpacked):
         # ---- in the setup
         fx.open_app("#setup")
         fx.click("#toStep2")
-        check("setup: step 2 offers the import to people coming from Cookie AutoDelete",
-              fx.shown("#setupImport") and fx.xtext(".import-hint").startswith("Coming from Cookie AutoDelete?"), fx.xtext(".import-hint"))
+        check("setup: step 2 offers the import to people coming from Cookie AutoDelete, or from Dustpan elsewhere",
+              fx.shown("#setupImport") and fx.xtext(".import-hint").startswith("Coming from Cookie AutoDelete, or from Dustpan in another Firefox?")
+              and fx.xtext("#setupImport") == "Import the keep list", fx.xtext(".import-hint"))
         asked = choose(fx, "#setupImport", CAD_SETTINGS)
         check("the button opens a file chooser", asked is True)
         check("Cookie AutoDelete's settings file is recognised, and the right file is named",
@@ -1081,9 +1111,10 @@ def session_import(unpacked):
         notes_file = tmp / "sites.txt"
         notes_file.write_text("example.com\nother.com\n", encoding="utf-8")
         choose(fx, "#importBtn", notes_file)
-        check("a file that is not a Cookie AutoDelete list is refused, with how to get the right one",
-              wait(lambda: (fx.xtext("#importText") or "").startswith("This file is not a Cookie AutoDelete keep list."), 4)
-              and fx.xtext("#importHead") == "Not imported: sites.txt", fx.xtext("#importText"))
+        check("a file that is no keep list is refused, with what is taken and how to get Cookie AutoDelete's",
+              wait(lambda: (fx.xtext("#importText") or "").startswith("This file is not a keep list Dustpan can read. It takes a list saved here "
+                                                                      "with Export keep list, or the keep list of Cookie AutoDelete."), 4)
+              and "click Export Expressions" in fx.xtext("#importText") and fx.xtext("#importHead") == "Not imported: sites.txt", fx.xtext("#importText"))
         empty = tmp / "CAD_Expressions_empty.json"
         empty.write_text("{}", encoding="utf-8")
         choose(fx, "#importBtn", empty)
@@ -1098,13 +1129,454 @@ def session_import(unpacked):
         check("storage holds the sites, not the file or its other entries",
               not any(x in dump for x in ("cadpriv", "cadnone", "nomatch", "CAD_Expressions", "fe80", "notes.html", "Ja8Ks2dFg")), dump[:300])
         check("Good to know mentions the import", "Moving from Cookie AutoDelete." in fx.xtext("#about"))
+
+        # ---- Dustpan's own keep list as a file: out...
+        fx.open_app()
+        check("Sites offers to export the keep list and to import one, and says what an import does",
+              fx.xtext("#exportBtn") == "Export keep list" and fx.xtext("#importBtn") == "Import a keep list"
+              and "for a backup or for another Firefox" in fx.xtext(".import-help") and "Cookie AutoDelete" in fx.xtext(".import-help")
+              and "An import only adds sites" in fx.xtext(".import-help"), fx.xtext(".import-help"))
+        kept_now = fx.keep()
+        fx.click("#exportBtn")
+
+        def saved_file():
+            for p in downloads.glob("dustpan-keep-list-*.json"):
+                return p, json.loads(p.read_text(encoding="utf-8"))
+            return None
+
+        path, saved = wait(saved_file, 10, 0.2) or (None, {})
+        check("Export saves the sites and how long each is kept, in order, and nothing else",
+              path is not None and len(list(downloads.iterdir())) == 1 and sorted(saved) == ["exported", "keep", "kind", "version"]
+              and saved["kind"] == "dustpan-keep-list" and saved["version"] == 1 and saved["keep"] == kept_now
+              and list(saved["keep"]) == sorted(kept_now) and len(kept_now) == 12 and saved["exported"].startswith(time.strftime("%Y-", time.gmtime())),
+              (path, saved))
+        check("the page says what was saved", path is not None and fx.xtext("#exportMsg") == f"Exported 12 sites as {path.name}.", fx.xtext("#exportMsg"))
+        if path is None:  # keep going with a file of the same kind, so that one failure does not hide the rest
+            path = tmp / "dustpan-keep-list-stand-in.json"
+            path.write_text(json.dumps({"kind": "dustpan-keep-list", "version": 1, "keep": kept_now}), encoding="utf-8")
+
+        # ...and in again, into a list that lost two sites and holds a third at another level
+        fx.keep_set("example.com", None)
+        fx.keep_set("cadrx.test", None)
+        fx.keep_set("alice.github.io", "always")
+        smaller = fx.keep()
+        choose(fx, "#importBtn", path)
+        check("a list saved by Dustpan is recognised, and previewed in its own words",
+              wait(lambda: fx.shown("#importSlotSites #importYes"), 4) and fx.xtext("#importHead") == f"From {path.name}"
+              and fx.xtext("#importText") == "2 sites will be added to your keep list: 2 sites kept always. Nothing is changed until you click Add."
+              and fx.xtext("#importYes") == "Add 2 sites to the keep list" and fx.xtext("#exportMsg") == "", fx.xtext("#importText"))
+        groups = import_groups(fx)
+        check("preview: the two missing sites, and the ten that are there already, the changed one at the level it has here",
+              groups.get("always") == ["cadrx.test", "example.com"] and "session" not in groups and len(groups.get("already") or []) == 10
+              and "alice.github.io: kept always" in groups["already"] and "patterns" not in groups and "skipped" not in groups, groups)
+        check("preview: no notes are needed for a list of whole sites, and nothing is changed yet", fx.xtexts("#importNotes li") == [] and fx.keep() == smaller,
+              fx.xtexts("#importNotes li"))
+        fx.click("#importYes")
+        check("Add puts the missing sites back and leaves the others as they are",
+              wait(lambda: fx.keep() == {**kept_now, "alice.github.io": "always"}, 4)
+              and wait(lambda: fx.xtext("#importText") == "Added 2 sites to your keep list. The Kept filter below shows them.", 3), fx.keep())
+
+        # a list someone edited by hand
+        odd = tmp / "dustpan-keep-list-edited.json"
+        odd.write_text(json.dumps({"kind": "dustpan-keep-list", "version": 1, "keep": {
+            "mail.dnew1.test": "always", "https://www.dnew2.test/inbox?x=1": "always", "dnew3.test": "session", "www.dnew3.test": "always",
+            "DNEW5.TEST": "session", "dnew4.test": "forever", "not a site!": "always", "example.com": "session", "dnew6.test": 7}}), encoding="utf-8")
+        choose(fx, "#importBtn", odd)
+        check("an edited list: host names and addresses become their sites, the longer promise wins, a site already kept stays as it is",
+              wait(lambda: fx.shown("#importYes"), 4)
+              and fx.xtext("#importText") == "4 sites will be added to your keep list: 3 sites kept always and 1 site kept until Firefox closes. "
+                                             "Nothing is changed until you click Add.", fx.xtext("#importText"))
+        groups = import_groups(fx)
+        check("an edited list: what is added, what is there already and what is left out, with the reason",
+              groups.get("always") == ["dnew1.test", "dnew2.test", "dnew3.test"] and groups.get("session") == ["dnew5.test"]
+              and groups.get("already") == ["example.com: kept always"]
+              and sorted(groups.get("skipped") or []) == ["dnew4.test: neither kept always nor kept until Firefox closes",
+                                                          "dnew6.test: neither kept always nor kept until Firefox closes",
+                                                          "not a site!: not an address Dustpan can read"], groups)
+        notes = fx.xtexts("#importNotes li")
+        check("an edited list: the notes say that whole sites are kept, without a word about Cookie AutoDelete",
+              len(notes) == 2 and notes[0] == "Dustpan keeps whole sites. An entry for mail.example.com keeps everything under example.com."
+              and notes[1].startswith("Kept until Firefox closes:") and not any("Cookie AutoDelete" in x for x in notes), notes)
+        fx.click("#importYes")
+        check("and Add does exactly that", wait(lambda: {k: v for k, v in fx.keep().items() if k.startswith("dnew")}
+              == {"dnew1.test": "always", "dnew2.test": "always", "dnew3.test": "always", "dnew5.test": "session"}, 4)
+              and fx.keep()["example.com"] == "always", fx.keep())
+
+        # files of Dustpan's kind that can not be used
+        kept_now = fx.keep()
+        for name, body, want in (
+            ("none.json", {"kind": "dustpan-keep-list", "version": 1, "keep": {}}, "This Dustpan keep list is empty: there are no sites in it."),
+            ("later.json", {"kind": "dustpan-keep-list", "version": 2, "keep": {"dlater.test": "always"}},
+             "This keep list was saved by a newer version of Dustpan than this one. Update Dustpan and import it again. Nothing was changed."),
+            ("broken.json", {"kind": "dustpan-keep-list", "version": 1, "keep": ["dbroken.test"]},
+             "This Dustpan keep list can not be read: there is no list of sites in it. Nothing was changed."),
+        ):
+            f = tmp / name
+            f.write_text(json.dumps(body), encoding="utf-8")
+            choose(fx, "#importBtn", f)
+            check(f"{name}: refused with the reason, and nothing to click but Close",
+                  wait(lambda: fx.xtext("#importText") == want, 4) and fx.xtext("#importHead") == f"Not imported: {name}"
+                  and not fx.shown("#importYes") and fx.xtext("#importNo") == "Close" and fx.keep() == kept_now, fx.xtext("#importText"))
+        fx.click("#importNo")
+        dump = json.dumps(fx.store(None)) + json.dumps(fx.sess(None))
+        check("nothing of those files is kept beyond the sites that were added", not any(x in dump for x in ("dlater", "dbroken", "dnew4", "dnew6", "inbox")), dump[:300])
+        check("Good to know says what the file is for, and that an import only adds",
+              "Your keep list as a file." in fx.xtext("#about") and "nothing is removed" in fx.xtext("#about"))
     finally:
         fx.quit()
         shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(downloads, ignore_errors=True)
+
+
+# ==================================================================== data
+
+# For this session the test server doubles as an HTTP proxy, so http://any.name/ is a site on the
+# usual port. That is where sites keep their storage in real life, and Firefox clears storage by
+# host name and port. Service workers and the Cache API need a secure context: these plain-http
+# test hosts are declared to be one.
+DATA_SECURE = [
+    "www.dplain.test", "www.dsite.test", "app.dsite.test", "api.dsite.test", "quiet.dsite.test", "www.dport.test", "www.dkept.test",
+    "www.dbare.test", "www.dbox.test", "www.dpriv.test", "top.dkeep.test", "widget.dtrack.test", "top.dclean.test", "widget.dstay.test",
+    "www.dopen.test", "www.dsweep.test", "www.dprev.test", "www.dsess.test", "www.dafter.test",
+]
+KINDS = ("ls", "idb", "sw", "cached")
+_tag = [0]
+
+
+def data_prefs():
+    return {
+        "network.proxy.type": 1, "network.proxy.http": "127.0.0.1", "network.proxy.http_port": PORT,
+        "network.proxy.no_proxies_on": "", "network.proxy.allow_hijacking_localhost": True,
+        "dom.security.https_first": False, "dom.security.https_first_schemeless": False, "dom.security.https_only_mode": False,
+        "dom.securecontext.allowlist": ",".join(DATA_SECURE),
+        "dom.serviceWorkers.testing.enabled": True, "dom.caches.testing.enabled": True,
+    }
+
+
+def new_tag():
+    _tag[0] += 1
+    return f"s{_tag[0]}"
+
+
+def reported(tag):
+    rep = wait(lambda: st.report(tag), 15, 0.1) or {}
+    return {key: rep.get(key) for key in KINDS}
+
+
+def storage_tab(fx, url, close, **opts):
+    """Open a /store, /read or /holds page and return what the storage page in it reported (and the tab, when it stays open)."""
+    tag = new_tag()
+    tab = fx.open(f"{url}&tag={tag}", **opts)
+    out = reported(tag)
+    if not close:
+        return out, tab
+    time.sleep(0.2)
+    fx.close(tab)
+    return out
+
+
+def put(fx, host, k, close=True, cookies=True, **opts):
+    """A page of that host writes k into local storage, IndexedDB and the Cache API and registers a service worker."""
+    return storage_tab(fx, f"http://{host}/store?k={k}" + ("" if cookies else "&c=0"), close, **opts)
+
+
+def put_inside(fx, top, host, k, close=True, cookies=True, **opts):
+    """The same from an iframe: `host` embedded in a page of `top`."""
+    return storage_tab(fx, f"http://{top}/holds?w={host}&p=store&k={k}" + ("" if cookies else "&c=0"), close, **opts)
+
+
+def not_now(fx, host):
+    """Take a site off the waiting list, as "Not now" in the popup does, so that looking at it does not clean it."""
+    site = ".".join(host.split(":")[0].split(".")[-2:])
+    time.sleep(0.3)
+    if fx.keep().get(site) or site in (fx.store("open").get("open") or []):
+        return  # kept, or still open in another tab: it is not waiting
+    if wait(lambda: site in fx.pending(), 1.5, 0.1):
+        fx.send("pending:cancel", site=site)
+
+
+def look(fx, host, **opts):
+    """What a page of that host finds in its storage."""
+    out = storage_tab(fx, f"http://{host}/read?k=x", True, **opts)
+    not_now(fx, host)
+    return out
+
+
+def look_inside(fx, top, host, **opts):
+    out = storage_tab(fx, f"http://{top}/holds?w={host}&p=read&k=x", True, **opts)
+    not_now(fx, top)
+    return out
+
+
+def cleared(rep):
+    return rep["ls"] is None and rep["idb"] is None and rep["sw"] == 0
+
+
+def holds(k):
+    return {"ls": k, "idb": k, "sw": 1, "cached": k}
+
+
+def cleaned_with_data(fx, site, timeout=G + 5):
+    """Wait for the activity entry of a clean that took the site data too."""
+    return wait(lambda: (lambda e: e if e and e.get("data") == "cleared" else None)(last_log(fx, site)), timeout, 0.2)
+
+
+def noted_hosts(fx):
+    return fx.store("hosts").get("hosts") or {}
+
+
+def session_data(unpacked):
+    """What a site stores besides cookies: left alone as installed, cleared with the site once the user has switched that on."""
+    fx = start(unpacked, data_prefs())
+    try:
+        man = json.loads((unpacked / "manifest.json").read_text(encoding="utf-8"))
+        check("clearing site data is an optional permission: nothing is asked for at install",
+              man.get("optional_permissions") == ["browsingData"] and "browsingData" not in man["permissions"] and fx.may_clear_data() is False, man)
+        enable(fx, {"dkept.test": "always", "dkeep.test": "always"})
+
+        # ---- as installed: cookies only
+        first = put(fx, "www.dplain.test", "P1")
+        check("the test page fills local storage, IndexedDB and the Cache API and registers a service worker", first == holds("P1"), first)
+        e = wait(lambda: last_log(fx, "dplain.test"), G + 5, 0.2) or {}
+        check("with the setting off, a site's cookies are cleaned as before", fx.names("dplain.test") == [] and e.get("count") == 3 and "data" not in e, e)
+        seen = look(fx, "www.dplain.test")
+        check("and nothing else of it is touched", seen == first, seen)
+        check("no host names are noted while it is off", "hosts" not in fx.store(None), sorted(fx.store(None)))
+
+        # ---- switching it on, the way a user does
+        fx.open_app("#settings")
+        words = fx.xtext("#settings")
+        check("Settings has it, unticked, and says what it costs",
+              fx.xjs("return document.getElementById('siteData').checked") is False and "Also clear what a site stored besides cookies" in words
+              and "local storage" in words and "IndexedDB" in words and "service workers" in words
+              and "This part can not be undone:" in words and "Restore only puts cookies back" in words, words[-600:])
+        fx.click("#siteData")
+        check("ticking it asks Firefox for the permission and switches it on",
+              wait(lambda: fx.settings().get("siteData") is True, 5) and fx.may_clear_data() is True
+              and fx.xjs("return document.getElementById('siteData').checked") is True, fx.settings())
+        check("the page says that switching it on deleted nothing",
+              fx.xtext("#siteDataMsg").startswith("On.") and "Nothing was deleted just now." in fx.xtext("#siteDataMsg"), fx.xtext("#siteDataMsg"))
+        check("and that is true", look(fx, "www.dplain.test") == first)
+
+        # ---- a clean takes the site data with the cookies
+        _, ta = put(fx, "www.dsite.test", "A", close=False)
+        _, tb = put(fx, "app.dsite.test", "B", close=False)
+        # Two more hosts of the site that no tab shows, embedded in pages of it: one sets cookies, one does not.
+        _, tc = put_inside(fx, "www.dsite.test", "api.dsite.test", "C", close=False)
+        _, td = put_inside(fx, "www.dsite.test", "quiet.dsite.test", "D", close=False, cookies=False)
+        _, tp = put(fx, "www.dport.test:8975", "PORT", close=False)
+        kept = put(fx, "www.dkept.test", "K")
+        time.sleep(0.5)
+        noted = noted_hosts(fx)
+        check("while it is on, the host names of the open sites are noted, with the port where there is one",
+              sorted(noted.get("dsite.test", [])) == ["app.dsite.test", "www.dsite.test"] and noted.get("dport.test") == ["www.dport.test:8975"], noted)
+        check("a site that is always kept is forgotten again as soon as it is closed", "dkept.test" not in noted, noted)
+        n = len(fx.names("dsite.test"))
+        fx.close(ta, tb, tc, td, tp)
+        e = cleaned_with_data(fx, "dsite.test") or {}
+        check("closing the site's tabs cleans it: its cookies and its site data, in one entry",
+              n >= 9 and e.get("count") == n and e.get("kind") == "auto" and fx.names("dsite.test") == [], (n, e, last_log(fx, "dsite.test")))
+        cleaned_with_data(fx, "dport.test")
+        noted = noted_hosts(fx)
+        check("the host names of a cleaned site are forgotten", "dsite.test" not in noted and "dport.test" not in noted, noted)
+        got = {h: look(fx, h) for h in ("www.dsite.test", "app.dsite.test")}
+        check("both hosts that the tabs showed have lost local storage, IndexedDB and service workers", all(cleared(v) for v in got.values()), got)
+        api = look(fx, "api.dsite.test")
+        check("so has a host that only an embedded frame used, because the site's cookies named it", cleared(api), api)
+        quiet = look(fx, "quiet.dsite.test")
+        check("a host of the site that no tab showed and no cookie named keeps its storage (Firefox clears by host name), though not its service worker",
+              quiet["ls"] == "D" and quiet["idb"] == "D" and quiet["sw"] == 0, quiet)
+        port = look(fx, "www.dport.test:8975")
+        check("a site on a port of its own is cleared too", cleared(port), port)
+        check("what the Cache API holds stays: Firefox gives an add-on no way to clear that for one site",
+              got["www.dsite.test"]["cached"] == "A" and got["app.dsite.test"]["cached"] == "B" and port["cached"] == "PORT", (got, port))
+        still = look(fx, "www.dkept.test")
+        check("a kept site keeps everything", still == kept == holds("K") and len(fx.names("dkept.test")) == 3, still)
+
+        # ---- the activity list, and Restore
+        fx.open_app("#activity")
+        row = '#logList .log-item[data-site="dsite.test"]'
+        check("the activity list says that site data went too", (fx.xtext(row + " .log-meta") or "").startswith(f"cleaned: {n} cookies and site data"),
+              fx.xtext(row + " .log-meta"))
+        btn = row + ' [data-restore="can"]'
+        title = fx.xjs("const b = document.querySelector(arguments[0]); return b ? b.title : null;", btn) or ""
+        check("Restore is offered for the cookies, and says that the site data stays deleted",
+              fx.xtext(btn) == "Restore cookies" and title.startswith("Puts the deleted cookies back.") and title.endswith("The site data stays deleted."), (fx.xtext(btn), title))
+        fx.click(btn)
+        check("restoring puts the cookies back and says what it can not put back",
+              wait(lambda: len(fx.names("dsite.test")) == n, 5)
+              and wait(lambda: (fx.xtext("#noticeText") or "").endswith("The site data that was cleared with them stays deleted."), 3), fx.xtext("#noticeText"))
+        check("the entry then reads 'Restored: cookies'", wait(lambda: fx.xtext(row + ' [data-restore="done"]') == "Restored: cookies", 3),
+              fx.xtext(row + ' [data-restore="done"]'))
+        check("and the storage is still empty", cleared(look(fx, "www.dsite.test")))
+
+        bare = put(fx, "www.dbare.test", "BARE", cookies=False)
+        e = cleaned_with_data(fx, "dbare.test") or {}
+        check("a site without any cookies is cleaned too while site data is on, and listed", bare == holds("BARE") and e.get("count") == 0, e)
+        fx.open_app("#activity")
+        row = '#logList .log-item[data-site="dbare.test"]'
+        check("its line says 'site data', with nothing to restore",
+              (fx.xtext(row + " .log-meta") or "").startswith("cleaned: site data") and fx.xtext(row + ' [data-restore="none"]') == "Nothing to restore"
+              and not fx.shown(row + ' [data-restore="can"]'), fx.xtext(row))
+        check("and its storage is gone", cleared(look(fx, "www.dbare.test")))
+
+        # ---- containers; a container that no longer exists
+        box = {"cookieStoreId": "firefox-container-1"}
+        fx.api("const g = await browser.storage.local.get('stores');"
+               "await browser.storage.local.set({ stores: [...(g.stores || []), 'firefox-container-99'] });")
+        _, t1 = put(fx, "www.dbox.test", "DEF", close=False)
+        _, t2 = put(fx, "www.dbox.test", "BOX", close=False, **box)
+        both = (look(fx, "www.dbox.test"), look(fx, "www.dbox.test", **box))
+        fx.close(t1, t2)
+        e = cleaned_with_data(fx, "dbox.test") or {}
+        after = (look(fx, "www.dbox.test"), look(fx, "www.dbox.test", **box))
+        check("a container has storage of its own", both == (holds("DEF"), holds("BOX")), both)
+        check("a site is cleared in every container at once", bool(e) and cleared(after[0]) and cleared(after[1]), (e, after))
+        check("a container that was deleted since is no reason to report a failure", e.get("data") == "cleared" and "firefox-container-99" in fx.store("stores")["stores"], e)
+
+        # ---- a private window
+        _, tn = put(fx, "www.dpriv.test", "NORM", close=False)
+        fx.open_private_window("http://www.dpriv.test/store?k=PRIV&tag=priv1")
+        wrote = reported("priv1")
+        fx.close(tn)
+        e = cleaned_with_data(fx, "dpriv.test")
+        fx.open_private_window("http://www.dpriv.test/read?k=x&tag=priv2")
+        seen = reported("priv2")
+        check("a private window has storage of its own", wrote == holds("PRIV"), wrote)
+        check("cleaning the site leaves the private window's local storage, IndexedDB and cookies alone",
+              bool(e) and seen["ls"] == "PRIV" and seen["idb"] == "PRIV" and len(fx.private_cookies("dpriv.test")) == 3
+              and cleared(look(fx, "www.dpriv.test")), (e, seen, fx.private_cookies("dpriv.test")))
+        fx.open_app("#about")
+        check("its service workers are the exception, which the dashboard states: Firefox removes those everywhere at once",
+              seen["sw"] == 0 and "private windows included" in fx.xtext("#about"), seen)
+        fx.close_private_windows()
+
+        # ---- embedded content: Firefox clears by host name, not by the site it was embedded in
+        part, tk = put_inside(fx, "top.dkeep.test", "widget.dtrack.test", "PART", close=False)
+        own = put(fx, "widget.dtrack.test", "OWN")
+        e = cleaned_with_data(fx, "dtrack.test")
+        inside = look_inside(fx, "top.dkeep.test", "widget.dtrack.test")
+        check("embedded content has storage of its own, apart from the same host visited directly", part == holds("PART") and own == holds("OWN"), (part, own))
+        check("cleaning a site also clears what it stored while embedded in another site, a kept one too",
+              bool(e) and cleared(inside) and cleared(look(fx, "widget.dtrack.test")), (e, inside))
+        check("the cookies Firefox keeps for that embedded content belong to the kept site, and stay",
+              len(fx.names("dtrack.test", top="dkeep.test")) == 3 and fx.names("dtrack.test", top=False) == [], fx.names("dtrack.test"))
+        fx.close(tk)
+        stay = put_inside(fx, "top.dclean.test", "widget.dstay.test", "STAY")
+        e = cleaned_with_data(fx, "dclean.test")
+        jar = fx.names("dstay.test")
+        inside = look_inside(fx, "top.dclean.test", "widget.dstay.test")
+        check("cleaning a site deletes the cookies of what was embedded in it, and leaves what that content stored otherwise",
+              stay == holds("STAY") and bool(e) and jar == [] and inside["ls"] == "STAY" and inside["idb"] == "STAY", (e, jar, inside))
+        fx.open_app("#about")
+        check("the dashboard says both", "also clears what it stored while embedded in other sites, and leaves what other sites stored while embedded in it"
+              in fx.xtext("#about") and "Site data goes by host name." in fx.xtext("#about"))
+        check("and that the Sites list and 'Clean everything not kept' find sites by their cookies",
+              "go by cookies and do not find it afterwards" in fx.xtext("#about"))
+
+        # ---- cleaning by hand: the question says what goes
+        _, to = put(fx, "www.dopen.test", "OPEN", close=False, cookies=False)
+        fx.open_popup(to)
+        check("popup: the site's line says that its site data goes too",
+              fx.xtext("#siteState") == "Its cookies and its site data will be deleted 3 seconds after you close its last tab.", fx.xtext("#siteState"))
+        check("popup: a site without cookies can be cleaned while site data is on",
+              fx.xtext("#siteCount") == "no cookies" and fx.xjs("return document.getElementById('cleanSite').disabled") is False)
+        fx.click("#cleanSite")
+        check("popup: the question says what goes and that it can not be put back",
+              fx.xtext("#confirmText") == "Delete what dopen.test stored besides cookies? It has no cookies. Site data can not be put back."
+              and fx.xtext("#confirmYes") == "Delete site data", (fx.xtext("#confirmText"), fx.xtext("#confirmYes")))
+        fx.click("#confirmYes")
+        check("popup: it is done, and there is no Undo to offer",
+              wait(lambda: fx.xtext("#noticeText") == "Deleted the site data for dopen.test. There were no cookies. Site data can not be put back.", 4)
+              and not fx.shown("#undo"), fx.xtext("#noticeText"))
+        check("a page that is open loses its storage when its site is cleaned by hand", cleared(look(fx, "www.dopen.test")))
+        fx.close(to)
+        not_now(fx, "www.dopen.test")
+
+        sweep = put(fx, "www.dsweep.test", "SWEEP")
+        not_now(fx, "www.dsweep.test")
+        fx.open_app()
+        row = '#siteTable tr[data-site="dsweep.test"]'
+        fx.click(row + ' [data-act="clean"]')
+        check("dashboard: cleaning one site asks the same way",
+              fx.xtext("#confirmText") == "Delete 3 cookies and the site data for dsweep.test now? You will be signed out of it. Site data can not be put back."
+              and fx.xtext("#confirmYes") == "Delete 3 cookies and site data", (fx.xtext("#confirmText"), fx.xtext("#confirmYes")))
+        fx.click("#confirmNo")
+        fx.click("#cleanAll")
+        text = fx.xtext("#confirmText")
+        check("dashboard: 'Clean everything not kept' says that site data goes too, for good",
+              ", and what those sites stored besides cookies? You will be signed out of them. Site data can not be put back. Sites with an open tab" in text
+              and fx.xtext("#confirmYes").endswith(" and site data"), (text, fx.xtext("#confirmYes")))
+        fx.click("#confirmYes")
+        check("it reports both, and Undo is for the cookies",
+              wait(lambda: " and the site data from " in (fx.xtext("#noticeText") or "") and fx.xtext("#noticeText").endswith("Site data can not be put back."), 5)
+              and fx.xtext("#undo") == "Undo: put the cookies back", (fx.xtext("#noticeText"), fx.xtext("#undo")))
+        check("the swept site's storage is gone, the kept site's is not",
+              sweep == holds("SWEEP") and cleared(look(fx, "www.dsweep.test")) and look(fx, "www.dkept.test") == holds("K"))
+
+        # ---- automatic cleaning off: a preview, and nothing touched
+        fx.send("enabled:set", value=False)
+        put(fx, "www.dprev.test", "PREV")
+        put(fx, "www.dbare.test", "BARE2", cookies=False)
+        e = wait(lambda: last_log(fx, "dprev.test"), G + 5, 0.2) or {}
+        e0 = wait(lambda: (lambda x: x if x and x.get("kind") == "preview" else None)(last_log(fx, "dbare.test")), G + 5, 0.2) or {}
+        fx.open_app("#activity")
+        line = fx.xtext('#logList .log-item[data-site="dprev.test"] .log-meta') or ""
+        line0 = fx.xtext('#logList .log-item[data-site="dbare.test"] .log-meta') or ""
+        check("with automatic cleaning off, the preview says that site data would go too",
+              e.get("kind") == "preview" and line.startswith("would have been cleaned: 3 cookies and site data"), (e, line))
+        check("a site without cookies is previewed as well, the way a real clean would have listed it",
+              e0.get("count") == 0 and e0.get("data") == "preview" and line0.startswith("would have been cleaned: site data"), (e0, line0))
+        check("and nothing is touched", look(fx, "www.dprev.test") == holds("PREV") and len(fx.names("dprev.test")) == 3
+              and look(fx, "www.dbare.test") == holds("BARE2"))
+        fx.send("enabled:set", value=True)
+
+        # ---- kept until Firefox closes: cleared after the next start, from the host names noted before it
+        fx.keep_set("dsess.test", "session")
+        put(fx, "www.dsess.test", "SESS")
+        settle(fx, 1)
+        before = noted_hosts(fx)
+        check("kept until Firefox closes: nothing is cleared while Firefox is open, and its host names are remembered",
+              before.get("dsess.test") == ["www.dsess.test"] and fx.log(site="dsess.test") == [], before)
+        reason, t0 = restart(fx)
+        after = noted_hosts(fx)
+        check("at the start, the host names of sites that are neither open nor waiting are forgotten",
+              reason == "APP_STARTUP" and len(before) > 1 and sorted(after) == ["dsess.test"] and fx.settings().get("siteData") is True, (sorted(before), after))
+        e = wait(lambda: (lambda x: x if x and x.get("kind") == "start" else None)(last_log(fx, "dsess.test")), 80, 0.5) or {}
+        check("about a minute after the start the site is cleaned, site data included", e.get("data") == "cleared" and e.get("count") == 3
+              and 55 <= time.time() - t0 <= 75 and cleared(look(fx, "www.dsess.test")), (e, time.time() - t0))
+
+        # ---- switching it off
+        fx.open_app("#settings")
+        check("the setting is still ticked after the restart", fx.xjs("return document.getElementById('siteData').checked") is True)
+        fx.click("#siteData")
+        check("unticking it switches it off, gives the permission back and forgets the noted host names",
+              wait(lambda: fx.settings().get("siteData") is False, 5) and wait(lambda: fx.may_clear_data() is False, 3)
+              and "hosts" not in fx.store(None) and fx.xtext("#siteDataMsg").startswith("Off.")
+              and "the permission has been given back" in fx.xtext("#siteDataMsg"), (fx.settings(), fx.xtext("#siteDataMsg")))
+        put(fx, "www.dafter.test", "AFTER")
+        e = wait(lambda: last_log(fx, "dafter.test"), G + 5, 0.2) or {}
+        check("from then on a clean deletes cookies only again", e.get("count") == 3 and "data" not in e and fx.names("dafter.test") == []
+              and look(fx, "www.dafter.test") == holds("AFTER"), e)
+
+        # ---- the permission taken away from Firefox's side
+        fx.open_app("#settings")
+        fx.click("#siteData")
+        on = wait(lambda: fx.settings().get("siteData") is True, 5) and fx.may_clear_data() is True
+        fx.revoke_data_permission()
+        check("the permission switched off in Firefox's add-on settings switches the setting off too",
+              bool(on) and wait(lambda: fx.settings().get("siteData") is False, 5) and fx.may_clear_data() is False, fx.settings())
+        fx.open_app("#settings")
+        check("and the dashboard shows it unticked", fx.xjs("return document.getElementById('siteData').checked") is False)
+        dump = json.dumps(fx.store(None))
+        check("nothing of what the pages stored ended up in Dustpan's own storage", not any(x in dump for x in ("PART", "SWEEP", "PRIV", "BARE")), dump[:200])
+    finally:
+        fx.quit()
 
 
 SESSIONS = {"main": session_main, "fpi": session_fpi, "suspend": session_suspend, "access": session_access,
-            "restart": session_restart, "private": session_private, "control": session_control, "import": session_import}
+            "restart": session_restart, "private": session_private, "control": session_control, "import": session_import,
+            "data": session_data}
 
 
 def check_more_addons(api):

@@ -62,7 +62,7 @@ def latest_zip():
 
 
 class Fx:
-    def __init__(self, unpacked, hosts, prefs=None):
+    def __init__(self, unpacked, hosts, prefs=None, download_dir=None):
         os.environ.setdefault("SE_AVOID_STATS", "true")
         opts = Options()
         opts.binary_location = FIREFOX
@@ -76,6 +76,11 @@ class Fx:
         opts.set_preference("extensions.webextOptionalPermissionPrompts", False)
         opts.set_preference("browser.tabs.warnOnClose", False)
         opts.set_preference("browser.warnOnQuit", False)
+        if download_dir:
+            opts.set_preference("browser.download.folderList", 2)
+            opts.set_preference("browser.download.dir", str(download_dir))
+            opts.set_preference("browser.download.useDownloadDir", True)
+            opts.set_preference("browser.download.alwaysOpenPanel", False)
         for k, v in (prefs or {}).items():
             opts.set_preference(k, v)
         self.d = webdriver.Firefox(options=opts, service=Service(service_args=["--allow-system-access"]))
@@ -182,6 +187,18 @@ class Fx:
 
     def access(self):
         return self.api("return await browser.permissions.contains({ origins: ['*://*/*'] });")
+
+    def may_clear_data(self):
+        """Whether Firefox has given the permission that clearing site data needs."""
+        return self.api("return await browser.permissions.contains({ permissions: ['browsingData'] });")
+
+    def revoke_data_permission(self):
+        """What switching "Clear recent browsing history, cookies, and related data" off in about:addons does."""
+        return self.chrome_async("""
+          const { ExtensionPermissions } = ChromeUtils.importESModule("resource://gre/modules/ExtensionPermissions.sys.mjs");
+          const ext = WebExtensionPolicy.getByID(arguments[0]).extension;
+          await ExtensionPermissions.remove(arguments[0], { permissions: ["browsingData"], origins: [] }, ext);
+          return "ok";""", ADDON_ID)
 
     # ---- cookies
     def jar(self, host=None, store=None, top=None):
