@@ -91,7 +91,8 @@ export function logItem(entry, now, onRestore) {
   let meta = `${how}: ${things(data)} · ${ago(entry.at, now)}`;
   if (entry.left) meta += ` · ${entry.left} could not be deleted`;
   if (entry.data === "failed") meta += " · site data could not be cleared";
-  li.append(what, el("div", { class: "log-meta muted" }, meta));
+  const metaLine = el("div", { class: "log-meta muted" }, meta);
+  li.append(what, metaLine);
   const side = el("div", { class: "log-side" });
   if (entry.restoredAt) {
     const back = entry.restored === entry.count ? "Restored" : `Restored ${entry.restored} of ${entry.count}`;
@@ -100,6 +101,8 @@ export function logItem(entry, now, onRestore) {
     side.append(el("span", { class: "muted small-text", dataset: { restore: "none" }, title: DATA_NOT_RESTORED }, "Nothing to restore"));
   } else if (entry.restoreUntil > now) {
     const left = Math.max(1, Math.ceil((entry.restoreUntil - now) / 60000));
+    // The button's tooltip says how long a restore is possible. Touch screens show no tooltips: there it is written out.
+    metaLine.append(el("span", { class: "touch-only" }, ` (${left} min left)`));
     side.append(el("button", {
       class: "btn small", type: "button", dataset: { restore: "can" },
       title: `Puts the deleted cookies back. Possible for ${left} more ${left === 1 ? "minute" : "minutes"}.${data ? " The site data stays deleted." : ""}`,
@@ -110,6 +113,15 @@ export function logItem(entry, now, onRestore) {
   }
   li.append(side);
   return li;
+}
+
+/**
+ * Why a button is disabled, in a line of its own under it. Its tooltip says the
+ * same, so only touch screens show the line (base.css): they show no tooltips.
+ */
+export function showWhy(node, text) {
+  node.textContent = text;
+  node.hidden = !text;
 }
 
 export function keepLabel(level) {

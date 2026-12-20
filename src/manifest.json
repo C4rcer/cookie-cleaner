@@ -2,13 +2,16 @@
   "manifest_version": 3,
   "name": "Dustpan: Auto Cookie Cleaner",
   "short_name": "Dustpan",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Deletes a site's cookies shortly after you close its last tab, except for the sites you choose to keep. Off until you set it up, and a wrong clean can be undone. Free, no ads, no tracking.",
   "browser_specific_settings": {
     "gecko": {
       "id": "dustpan-cookie-cleaner@c4rcer",
       "strict_min_version": "142.0",
       "data_collection_permissions": { "required": ["none"] }
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
     }
   },
   "permissions": ["cookies", "tabs", "storage", "alarms"],

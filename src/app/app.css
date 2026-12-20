@@ -75,3 +75,22 @@ td:last-child { text-align: right; width: 1%; white-space: nowrap; }
 .setting p { margin-top: 4px; font-size: 13px; }
 .setting .notice-line { margin-top: 8px; padding: 7px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--fg); }
 #support .support-actions { margin-top: 10px; }
+
+/* Touch screens: the keep picker in each row, big enough for a finger. */
+@media (pointer: coarse) { td select { padding: 8px 6px; } }
+
+/* Phones: the header wraps, and each site in the Sites table becomes two lines instead of five columns. */
+@media (max-width: 560px) {
+  main { padding: 14px 10px 48px; }
+  .card { padding: 14px 12px; }
+  .top { flex-wrap: wrap; row-gap: 4px; padding: 10px 14px; }
+  .top nav { order: 3; flex-basis: 100%; }
+  #siteTable thead { display: none; }
+  #siteTable, #siteTable tbody, #siteTable td { display: block; }
+  #siteTable tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+  #siteTable tr:last-child { border-bottom: 0; }
+  #siteTable td { padding: 0; border: 0; width: auto; }
+  #siteTable td.site { flex-basis: 100%; max-width: none; }
+  #siteTable td.num::before { content: "Cookies: "; }
+  #siteTable td:last-child { margin-left: auto; }
+}

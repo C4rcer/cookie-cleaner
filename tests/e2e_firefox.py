@@ -110,6 +110,9 @@ def session_main(unpacked):
         check("manifest: no data collection, non-persistent background page",
               man["browser_specific_settings"]["gecko"]["data_collection_permissions"] == {"required": ["none"]}
               and man["background"] == {"scripts": ["background.js"], "type": "module"}, man)
+        check("manifest: offered on Firefox for Android too, from Firefox 142 as on desktop",
+              man["browser_specific_settings"].get("gecko_android") == {"strict_min_version": "142.0"}
+              and man["browser_specific_settings"]["gecko"]["strict_min_version"] == "142.0", man["browser_specific_settings"])
         check("install opens no tab and no window", fx.handles_after_install == 1, fx.handles_after_install)
         check("fresh install: automatic cleaning is off", fx.state()["settings"]["enabled"] is False and fx.state()["settings"]["setupDone"] is False)
         check("site access is granted at install", fx.access() is True)
@@ -128,6 +131,14 @@ def session_main(unpacked):
               fx.xtext("#siteName") == "example.com" and fx.xtext("#siteCount") == "4 cookies", (fx.xtext("#siteName"), fx.xtext("#siteCount")))
         check("popup while off: 'would be cleaned', not 'will be'", fx.xtext("#siteState").startswith("Would be cleaned 3 seconds after")
               and "if automatic cleaning were on" in fx.xtext("#siteState"), fx.xtext("#siteState"))
+        check("popup: the gear button has a name for screen readers, the same as its tooltip",
+              fx.xjs("const b = document.getElementById('btnOptions'); return [b.getAttribute('aria-label'), b.title];")
+              == ["Keep list, activity and settings", "Keep list, activity and settings"])
+        off_all = fx.xjs("return document.getElementById('cleanAll').disabled")
+        why_all = fx.xtext("#cleanAllWhy")
+        check("popup: with a mouse, why 'Clean everything not kept' is disabled stays in its tooltip (touch screens show it as a line)",
+              why_all == ("Nothing to clean: every site with cookies is open or kept." if off_all else "") and not fx.shown("#cleanAllWhy"),
+              (off_all, why_all))
         fx.close(t)
         p = wait(lambda: fx.pending().get("example.com"), 3)
         check("off: closing the tab only schedules a preview", bool(p) and p["preview"] is True, p)
@@ -315,6 +326,9 @@ def session_main(unpacked):
         fx.open_popup(fx.page_tab_id())
         check("popup lists the clean with a Restore button", fx.xtexts("#recentList .log-item .site")[0] == "restore.test"
               and fx.shown('#recentList .log-item[data-site="restore.test"] [data-restore="can"]'))
+        mins = '#recentList .log-item[data-site="restore.test"] .log-meta .touch-only'
+        check("with a mouse, the minutes left for Restore stay in the button's tooltip (touch screens show them after the line)",
+              fx.xtext(mins) in ("(15 min left)", "(14 min left)") and not fx.shown(mins), fx.xtext(mins))
         fx.click('#recentList .log-item[data-site="restore.test"] [data-restore="can"]')
         check("restore puts every cookie back exactly as it was: HttpOnly, session and domain-wide included",
               wait(lambda: snap(fx, "restore.test") == want, 5), snap(fx, "restore.test"))
@@ -635,6 +649,20 @@ def session_main(unpacked):
         where = fx.click_toolbar_button()
         got = wait(lambda: (lambda r: r if r and r.get("ready") == "1" else None)(fx.popup_read("#siteName")), 8)
         check("the real toolbar popup shows the site of the tab it was opened on", where == "nav-bar" and bool(got) and got["text"] == "real.test", (where, got))
+        # In the real panel the viewport is as wide as the popup's body, so a phone rule such as
+        # @media (max-width: 500px) would widen the panel. Only this check, on the first real open, sees that.
+        widths = []
+
+        def still():
+            fx.to_page()
+            with fx.d.context("chrome"):
+                widths.append(fx.d.execute_script("""
+                  const b = document.querySelector("browser.webextension-popup-browser");
+                  return b ? Math.round(b.getBoundingClientRect().width) : null;"""))
+            return len(widths) >= 3 and widths[-1] is not None and widths[-1] == widths[-2] == widths[-3]
+
+        wait(still, 6, 0.25)
+        check("the real toolbar panel stays 372 px wide: no phone rule widens it", widths[-1:] == [372], widths[-4:])
         fx.page_get("about:blank")
     finally:
         fx.quit()

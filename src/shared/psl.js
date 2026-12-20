@@ -119,6 +119,8 @@ function webUrl(url, depth = 0) {
     return null;
   }
   if (u.protocol === "about:" && u.pathname === "reader") return webUrl(u.searchParams.get("url"), depth + 1);
+  // Firefox for Android shows reader view as a page of its own built-in add-on: moz-extension://<id>/readerview.html?url=<page>
+  if (u.protocol === "moz-extension:" && u.pathname === "/readerview.html" && u.searchParams.has("url")) return webUrl(u.searchParams.get("url"), depth + 1);
   if (u.protocol !== "http:" && u.protocol !== "https:") return null;
   return u;
 }

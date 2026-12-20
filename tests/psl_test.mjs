@@ -84,6 +84,10 @@ const urls = [
   ["https://user:pw@www.example.org/", "example.org"],
   ["view-source:https://www.example.com/page", "example.com"],
   ["about:reader?url=https%3A%2F%2Fnews.example.co.uk%2Fstory", "example.co.uk"],
+  // reader view on Firefox for Android: a page of its built-in reader add-on, with the page's address in "url"
+  ["moz-extension://4b1e2a3c-5d6f-4789-8abc-def012345678/readerview.html?url=https%3A%2F%2Fnews.example.co.uk%2Fstory%3Fp%3D2&id=7&colorScheme=light", "example.co.uk"],
+  ["moz-extension://4b1e2a3c-5d6f-4789-8abc-def012345678/readerview.html", ""],
+  ["moz-extension://0f7c1b6e/app/app.html?url=https%3A%2F%2Fexample.com%2F", ""],
   ["blob:https://app.example.com/0f7c1b6e", "example.com"],
   ["http://192.168.1.20:3000/", "192.168.1.20"],
   ["http://[::1]:8080/", "::1"],

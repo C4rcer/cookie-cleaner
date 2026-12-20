@@ -35,6 +35,20 @@ a { color: var(--accent); }
 .icon-btn { border: 1px solid var(--border); background: transparent; color: var(--fg); border-radius: 8px; width: 28px; height: 28px; cursor: pointer; font-size: 15px; }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
+/* Touch screens: controls a finger can hit. A mouse is a fine pointer, so the desktop does not change. */
+@media (pointer: coarse) {
+  .btn.small { padding: 8px 12px; }
+  .icon-btn { width: 40px; height: 40px; }
+  button.link-btn { padding: 8px 2px; }
+}
+
+/* What a tooltip tells a mouse user. Touch screens show no tooltips, so there it is written out. */
+.why, .touch-only { display: none; }
+@media (hover: none) {
+  .why { display: block; margin-top: 6px; }
+  .touch-only { display: inline; }
+}
+
 .tag { display: inline-block; padding: 1px 7px; border-radius: 999px; background: var(--bg2); color: var(--muted); font-size: 11px; font-weight: 600; }
 .tag.ok { background: var(--accent-soft); color: var(--accent); }
 .tag.warn { background: var(--warn-soft); color: var(--warn); }

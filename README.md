@@ -1,6 +1,6 @@
 # Dustpan: Auto Cookie Cleaner
 
-Firefox add-on (desktop) that deletes a site's cookies shortly after you close
+Firefox add-on (desktop and Android) that deletes a site's cookies shortly after you close
 its last tab, except for the sites you choose to keep. On request it clears
 what the site stored besides cookies too. Free, every feature unlocked, no
 ads, no tracking, optional Ko-fi tip.
@@ -15,9 +15,7 @@ twitch.tv, has no cookie features at all, and this one needs cookie access for
 every site (an "all websites" prompt that YTE's users should never be asked
 for in an update).
 
-Desktop only: there is no Android emulator on the build machine, so nothing
-could be tested on Firefox for Android. The manifest has no `gecko_android`
-block and the listing says so.
+Also on Firefox for Android since 0.3.0: see [Android](#android).
 
 ## Name
 
@@ -200,7 +198,9 @@ the Public Suffix List (both sections, ICANN and private, as Firefox itself
 uses them). So `mail.example.com` and `accounts.example.com` are one site,
 `shop.example.co.uk` and `news.other.co.uk` are two, and `alice.github.io` and
 `bob.github.io` are two. IP addresses and single-label hosts are their own
-site. Reader view, view-source and blob: addresses count as their page's site.
+site. Reader view (also Firefox for Android's, a `readerview.html?url=` page of
+its built-in reader add-on), view-source and blob: addresses count as their
+page's site.
 
 **Which site a cookie belongs to**: a cookie that Firefox keeps apart per
 visited site belongs to that visited site. With first-party isolation that is
@@ -312,7 +312,59 @@ Unicode rules converted to punycode with `URL`).
   session on its own server in the meantime, the restored cookie is refused by
   the site and the user signs in again.
 - Sites open only in a private window are never seen or cleaned (Firefox's job).
-- Desktop only, see above.
+- On Android, a site whose tabs Android unloaded is cleaned like a closed
+  one, see [Android](#android).
+
+## Android
+
+Listed for Firefox for Android since 0.3.0 (`gecko_android` in the manifest).
+What is different there:
+
+- The popup opens from Firefox's menu, Extensions, Dustpan, and fills the
+  screen (`html.android` in `popup.css`; on a computer the panel stays 372 px).
+- Android stops the content process of a tab in the background when it needs
+  the memory. To an add-on that looks like the tab closing (`tabs.onRemoved`,
+  `isWindowClosing` false), and `tabs.query` no longer lists the tab, although
+  it stays in the tab tray and loads again when it is tapped. Only the tab in
+  front is created again (with a new id) when Firefox comes back. So a site
+  whose tabs are all unloaded is cleaned like a closed one, and the setup, the
+  dashboard and the popup tell Android users to keep the sites they want to
+  stay signed in to.
+- While Firefox has no loaded tab at all, nothing is cleaned: `runDue` marks
+  the due cleans `held` and schedules nothing for them. Once a tab is loaded
+  again (`recompute`), every held site waits the full delay from then, so the
+  tab the user comes back to saves its site, and the sites still unloaded are
+  cleaned after the delay. The popup shows a held site as waiting "once a tab
+  is open".
+- No "keep until Firefox closes": Android stops and starts Firefox in the
+  background, so the end of a session can not be seen. A site on that level
+  (from an import or an older setting) is kept always (`keptForGood`), there
+  are no session or quit cleans at start, and the setting for sites left open
+  at quit and the level select are hidden.
+- Restore works while Firefox keeps running: it is memory only, as on a
+  computer, and Android may stop Firefox in the background.
+- `tabs.onUpdated` with a filter throws there (bug 1713819): Dustpan listens
+  without the filter when the filtered call fails.
+- Site data is cleared with `browsingData` as on a computer; Firefox for
+  Android asks for that permission with its own prompt. The keep list file:
+  export goes through Firefox's "Download file?" dialog into Downloads, and
+  import opens Android's file picker.
+
+`tests/android_hold_test.mjs` runs `background.js` in Node with a fake
+`browser` and a hand-set clock, in three scenarios: every tab unloaded on
+Android (held, then cleaned after a tab is back), one tab closed on Android,
+and every tab closed on a computer (cleaned as before).
+
+Tested by hand on the Android emulator (Android 16, x86_64) with Firefox for
+Android 162.0, with a debug copy under its own gecko id, driven over adb and
+Firefox's remote debugging protocol: the setup, a site cleaned 30 s after its
+tab was closed, every tab closed (held, then cleaned once a new tab was open),
+Android stopping every content process while Firefox was in the background
+(both sites held with their cookies; back in Firefox the tab in front came
+back and kept its site, signed in, and the unloaded site was cleaned 30 s
+later), the popup at 360 and 414 dp and the dashboard at 360 dp without
+sideways scrolling, clearing site data after Firefox's prompt, and export and
+import of the keep list.
 
 ## The background page
 
@@ -368,11 +420,13 @@ tools/release.py          build / lint / submit / status / contrib / screenshots
 
 ```powershell
 python tools/release.py lint                 # build + web-ext lint the zip (expect 0/0/0)
-node tests/psl_test.mjs                      # suffix list: 69 cases
+node tests/psl_test.mjs                      # suffix list: 72 cases
 node tests/cad_test.mjs                      # Cookie AutoDelete import: 52 cases
 node tests/keepfile_test.mjs                 # the keep list as a file: 41 cases
+node tests/background_test.mjs               # background helpers: 11 cases
+node tests/android_hold_test.mjs             # Android's unloaded tabs: 3 scenarios, 21 checks
 python -m pip install selenium pillow        # once, ideally in a venv, for the tests
-python tests/e2e_firefox.py                  # all nine sessions, 325 checks, about 10 minutes
+python tests/e2e_firefox.py                  # all nine sessions, 330 checks, about 10 minutes
 python tests/e2e_firefox.py access           # one session by name
 python tests/screenshots.py                  # regenerate store screenshots
 ```
@@ -386,13 +440,14 @@ host name; they are declared secure (`dom.securecontext.allowlist`), so that
 service workers and the Cache API work over plain http. Never run it against
 a real profile.
 
-Result on Firefox 147.0.3 (2026-12-05, version 0.2.0): 325 of 325, plus
-69 of 69 in `psl_test.mjs`, 52 of 52 in `cad_test.mjs` and 41 of 41 in
-`keepfile_test.mjs`.
+Result on Firefox 147.0.3 (2026-12-15, version 0.3.0): 330 of 330, plus
+72 of 72 in `psl_test.mjs`, 52 of 52 in `cad_test.mjs`, 41 of 41 in
+`keepfile_test.mjs`, 11 of 11 in `background_test.mjs` and all three
+scenarios (21 checks) in `android_hold_test.mjs`.
 
 | Session | Checks | What it covers |
 | --- | --- | --- |
-| `main` | 143 | Firefox's default cookie settings (Total Cookie Protection on). Manifest permissions, site data off and its permission not asked for; no tab on install. Off after install: closing a tab only logs a preview, nothing is deleted, "turn on" is refused until the setup is done. The setup: its words, open sites listed first, the summary and button count, nothing deleted when it is turned on. A site cleaned after its last tab closes, not before the delay, HttpOnly, session and domain-wide cookies included, and the server no longer sees the cookie. Keep always from one popup click, never cleaned, refused by both clean buttons. Subdomains grouped; `example.co.uk` vs `other.co.uk` and `alice.github.io` vs `bob.github.io` kept apart. A tab in another window, a tab in a container. The grace delay: reopening inside it, a full new wait after, "Not now". Restore: exact cookies back, HttpOnly too, the site knows the browser again, "Keep this site" after a restore, "Can no longer be restored" after 15 minutes, late restore refused, the memory buffer purged, the 4 MB cap. Partitioned cookies: cleaned and restored with the visited site, a tracker's own cookies apart from its partitioned ones, a kept site keeping what it embeds. Clean now (popup and dashboard) and clean everything: confirmation with the exact numbers, Cancel, Undo. Keep until Firefox closes while it stays open. Same-tab navigation both ways. Turning it off during a wait. The "restore session?" page. A tab closed by the browser itself. Going through the setup again. No cookie name or value in storage.local, the log, the popup or the dashboard. Dashboard keep list, filters, settings, activity. The thank-you card only after 1,000 cookies, "Don't ask again". Ko-fi links. The real toolbar popup. |
+| `main` | 148 | Firefox's default cookie settings (Total Cookie Protection on). Manifest permissions, site data off and its permission not asked for; no tab on install. Off after install: closing a tab only logs a preview, nothing is deleted, "turn on" is refused until the setup is done. The setup: its words, open sites listed first, the summary and button count, nothing deleted when it is turned on. A site cleaned after its last tab closes, not before the delay, HttpOnly, session and domain-wide cookies included, and the server no longer sees the cookie. Keep always from one popup click, never cleaned, refused by both clean buttons. Subdomains grouped; `example.co.uk` vs `other.co.uk` and `alice.github.io` vs `bob.github.io` kept apart. A tab in another window, a tab in a container. The grace delay: reopening inside it, a full new wait after, "Not now". Restore: exact cookies back, HttpOnly too, the site knows the browser again, "Keep this site" after a restore, "Can no longer be restored" after 15 minutes, late restore refused, the memory buffer purged, the 4 MB cap. Partitioned cookies: cleaned and restored with the visited site, a tracker's own cookies apart from its partitioned ones, a kept site keeping what it embeds. Clean now (popup and dashboard) and clean everything: confirmation with the exact numbers, Cancel, Undo. Keep until Firefox closes while it stays open. Same-tab navigation both ways. Turning it off during a wait. The "restore session?" page. A tab closed by the browser itself. Going through the setup again. No cookie name or value in storage.local, the log, the popup or the dashboard. Dashboard keep list, filters, settings, activity. The thank-you card only after 1,000 cookies, "Don't ask again". Ko-fi links. The real toolbar popup, and that it stays 372 px wide. Offered on Firefox for Android too (`gecko_android`); the gear button's name for screen readers; with a mouse, why "Clean everything not kept" is off and the minutes left for Restore stay in tooltips (a touch screen shows them as lines). |
 | `fpi` | 14 | `privacy.firstparty.isolate` on: every cookie carries `firstPartyDomain`; an embedded widget's cookies go with the visited site; grace delay, grouping, restore with HttpOnly, keep. Site data switched on: a cleaned site on a port of its own loses its local storage and IndexedDB, a kept one keeps them. |
 | `suspend` | 13 | `extensions.background.idle.timeout` 2 s, grace 6 s. The background page is seen "stopped" during the wait; the alarm wakes it and the site is cleaned on time from storage; Restore works from the stopped state; reopening wakes it and cancels the wait; what a tab has visited survives the stop. |
 | `access` | 14 | Site access switched off the way about:addons does it: noticed at once, the waiting list dropped, "!" on the button, nothing cleaned, both pages say "Paused" and why, clean buttons refuse; "Give access back" works and cleans nothing by itself; cleaning resumes for tabs closed after that. |

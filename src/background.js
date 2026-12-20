@@ -12,11 +12,13 @@
 //   2. The site must not be open in any tab, window or container.
 //   3. The site must not be on the keep list.
 //   4. Automatic cleaning must be switched on (otherwise it is only a preview).
-// A "site" is the registrable domain (see shared/psl.js).
+// A "site" is the registrable domain (see shared/psl.js). On Firefox for
+// Android nothing is cleaned while no tab is loaded at all (see runDue).
 
 import { loadPsl, siteOfHost, siteOfUrl, siteOfInput, hostOfUrl, normalizeHost } from "./shared/psl.js";
 import { planImport, CAD_MAX_ITEMS } from "./shared/cad.js";
 import { planKeepFile, KEEP_FILE_MAX_SITES } from "./shared/keepfile.js";
+import { onAndroid } from "./shared/platform.js";
 import {
   ORIGINS, DEFAULTS, GRACE_MIN, GRACE_MAX, STARTUP_DELAY_MS, RESTORE_MS, RESTORE_MAX_BYTES,
   RESTORE_MAX_ENTRIES, LOG_MAX, STORES_MAX, VISITED_MAX, KEEP_ALWAYS, KEEP_SESSION,
@@ -70,6 +72,15 @@ async function hasAccess() {
 async function liveTabs() {
   const tabs = await browser.tabs.query({});
   return tabs.filter((t) => !closedTabs.has(t.id));
+}
+
+/**
+ * Whether a keep level means the site is never cleaned. On Firefox for Android
+ * "until Firefox closes" counts as always: Android can stop Firefox in the
+ * background at any time, and no API tells that apart from the user closing it.
+ */
+function keptForGood(level, android) {
+  return level === KEEP_ALWAYS || (android && level === KEEP_SESSION);
 }
 
 // ------------------------------------------------------------------ start
@@ -176,11 +187,12 @@ function track(tabs, visited, settings, stores, hosts) {
  */
 async function recompute(reason = "closed") {
   await boot();
-  const [tabs, sess, got, access] = await Promise.all([
+  const [tabs, sess, got, access, android] = await Promise.all([
     liveTabs(),
     session.get("visited"),
     local.get(["settings", "keep", "pending", "open", "stores", "hosts"]),
     hasAccess(),
+    onAndroid(),
   ]);
   const settings = withDefaults(got.settings);
   const keep = got.keep || {};
@@ -196,8 +208,8 @@ async function recompute(reason = "closed") {
   const now = Date.now();
   let pendingChanged = false;
   for (const site of old) {
-    // A site that is always kept is never cleaned: once it is closed, its host names are of no use.
-    if (hosts && hosts[site] && !inUse.has(site) && keep[site] === KEEP_ALWAYS) {
+    // A site that is kept for good is never cleaned: once it is closed, its host names are of no use.
+    if (hosts && hosts[site] && !inUse.has(site) && keptForGood(keep[site], android)) {
       delete hosts[site];
       hostsChanged = true;
     }
@@ -211,6 +223,16 @@ async function recompute(reason = "closed") {
       pendingChanged = true;
     }
   }
+  if (android && tabs.length) {
+    // Firefox for Android has a tab again: what was held while it had none
+    // (see runDue) waits its time from now, like a site that was just closed.
+    for (const p of Object.values(pending)) {
+      if (!p.held) continue;
+      delete p.held;
+      p.due = now + graceMs(settings);
+      pendingChanged = true;
+    }
+  }
   const writes = {};
   if (old.length !== inUse.size || old.some((s) => !inUse.has(s))) writes.open = [...inUse].sort();
   if (pendingChanged) writes.pending = pending;
@@ -219,11 +241,11 @@ async function recompute(reason = "closed") {
   if (Object.keys(writes).length) await local.set(writes);
   if (visitedChanged) await session.set({ visited });
   if (pendingChanged) await schedule(pending);
-  return { tabs, inUse, current, settings, keep, pending, access };
+  return { tabs, inUse, current, settings, keep, pending, access, android };
 }
 
 async function schedule(pending) {
-  const dues = Object.values(pending).map((p) => p.due);
+  const dues = Object.values(pending).filter((p) => !p.held).map((p) => p.due);
   if (!dues.length) {
     await browser.alarms.clear(ALARM_SWEEP);
     return;
@@ -561,10 +583,21 @@ async function restoreEntries(ids) {
 
 async function runDue() {
   const r = await recompute();
-  const { pending, keep, settings, inUse, access } = r;
+  const { pending, keep, settings, inUse, access, android } = r;
   const now = Date.now();
-  const due = Object.entries(pending).filter(([, p]) => p.due <= now + 300);
+  const due = Object.entries(pending).filter(([, p]) => !p.held && p.due <= now + 300);
   if (!due.length) {
+    await schedule(pending);
+    return;
+  }
+  // Firefox for Android with no tab loaded at all. Android unloads tabs in
+  // the background and an add-on sees that as the tab closing, the same as
+  // when you close them all yourself. So nothing is cleaned until Firefox has
+  // a tab again (recompute then starts the wait over): the tab you come back
+  // to is loaded again by then, and its site stays signed in.
+  if (android && !r.tabs.length) {
+    for (const [, p] of due) p.held = true;
+    await local.set({ pending });
     await schedule(pending);
     return;
   }
@@ -582,8 +615,8 @@ async function runDue() {
     delete pending[site];
     if (!access || inUse.has(site)) continue;
     const level = keep[site];
-    // "Keep until Firefox closes" ends at the next start, and only there.
-    if (level === KEEP_ALWAYS || (level === KEEP_SESSION && p.reason !== "session")) continue;
+    // "Keep until Firefox closes" ends at the next start, and only there (never on Android).
+    if (keptForGood(level, android) || (level === KEEP_SESSION && p.reason !== "session")) continue;
     if (p.preview) preview.push(site);
     else if (settings.enabled) clean.push({ site, kind: p.reason === "session" || p.reason === "quit" ? "start" : "auto" });
   }
@@ -612,15 +645,21 @@ async function onBrowserStart() {
   const open = new Set(got.open || []);
   const due = Date.now() + STARTUP_DELAY_MS;
   const preview = !settings.enabled;
+  // On Firefox for Android a start does not mean the user closed Firefox:
+  // Android stops it in the background, and after a restart the tabs in the
+  // tab tray stay unloaded, out of sight of an add-on. There nothing is cleaned
+  // because Firefox started, and the setting for it is not offered.
+  const android = await onAndroid();
+  const atQuit = settings.cleanOpenAtQuit && !android;
   // Tabs that went away with their window may simply have been open when
   // Firefox quit. Unless the user asked for those to be cleaned, forget them.
-  if (!settings.cleanOpenAtQuit) {
+  if (!atQuit) {
     for (const site of Object.keys(pending)) if (pending[site].reason === "window") delete pending[site];
   }
   for (const [site, level] of Object.entries(keep)) {
-    if (level === KEEP_SESSION && !open.has(site)) pending[site] = { due, preview, reason: "session" };
+    if (level === KEEP_SESSION && !android && !open.has(site)) pending[site] = { due, preview, reason: "session" };
   }
-  if (settings.cleanOpenAtQuit) {
+  if (atQuit) {
     for (const site of got.prevOpen || []) {
       if (!open.has(site) && !keep[site] && !pending[site]) pending[site] = { due, preview, reason: "quit" };
     }
@@ -644,7 +683,7 @@ async function onBrowserStart() {
 
 // ------------------------------------------------------- toolbar button
 
-function paintTab(tab, keep) {
+function paintTab(tab, keep, android) {
   const site = siteOfUrl(tab.url);
   const level = site ? keep[site] : null;
   const tabId = tab.id;
@@ -652,7 +691,7 @@ function paintTab(tab, keep) {
   browser.action.setBadgeText({ tabId, text: level ? "✓" : null }).catch(quiet);
   if (level) browser.action.setBadgeBackgroundColor({ tabId, color: BADGE_KEPT }).catch(quiet);
   const title = !level ? null
-    : level === KEEP_ALWAYS ? `Dustpan: ${site} is kept`
+    : keptForGood(level, android) ? `Dustpan: ${site} is kept`
       : `Dustpan: ${site} is kept until Firefox closes`;
   browser.action.setTitle({ tabId, title }).catch(quiet);
 }
@@ -661,7 +700,7 @@ async function paintAll(r) {
   await browser.action.setBadgeText({ text: r.access ? "" : "!" });
   await browser.action.setBadgeBackgroundColor({ color: r.access ? BADGE_KEPT : BADGE_PROBLEM });
   await browser.action.setTitle({ title: r.access ? null : "Dustpan: paused, it has no access to your sites" });
-  for (const tab of r.tabs) paintTab(tab, r.keep);
+  for (const tab of r.tabs) paintTab(tab, r.keep, r.android);
 }
 
 // ---------------------------------------------------------------- what the pages ask for
@@ -706,6 +745,7 @@ async function buildOverview() {
     keep: r.keep[site] || null,
     open: r.inUse.has(site),
     due: r.pending[site] ? r.pending[site].due : 0,
+    held: !!(r.pending[site] && r.pending[site].held),
   }));
   return { now: Date.now(), settings: r.settings, access: r.access, sites };
 }
@@ -893,13 +933,19 @@ function tabsChanged(tab, reason) {
     const r = await recompute(reason);
     if (tab && tab.id != null) {
       const live = r.tabs.find((t) => t.id === tab.id);
-      if (live) paintTab(live, r.keep);
+      if (live) paintTab(live, r.keep, r.android);
     }
   });
 }
 
 browser.tabs.onCreated.addListener((tab) => tabsChanged(tab));
-browser.tabs.onUpdated.addListener((tabId) => tabsChanged({ id: tabId }), { properties: ["url"] });
+const onTabUpdated = (tabId) => tabsChanged({ id: tabId });
+try {
+  browser.tabs.onUpdated.addListener(onTabUpdated, { properties: ["url"] });
+} catch {
+  // Firefox for Android takes no filter here (bug 1713819).
+  browser.tabs.onUpdated.addListener((tabId, info) => { if (info && info.url) onTabUpdated(tabId); });
+}
 browser.tabs.onRemoved.addListener((tabId, info) => {
   closedTabs.add(tabId);
   tabsChanged(null, info && info.isWindowClosing ? "window" : "closed");

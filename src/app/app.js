@@ -1,9 +1,10 @@
 import { wireSupportLinks } from "../shared/support.js";
 import { renderMoreAddons } from "../shared/more-addons.js";
 import { GRACE_CHOICES, graceLabel, KEEP_ALWAYS, KEEP_SESSION, DATA_PERMISSION } from "../shared/config.js";
+import { onAndroid } from "../shared/platform.js";
 import {
   $, el, send, cookieCount, siteCount, until, debounce, logItem, requestAccess, cleanedText, restoredText, RESTORE_MINUTES,
-  keepLabel, cleanQuestion, sweepQuestion,
+  keepLabel, cleanQuestion, sweepQuestion, showWhy,
 } from "../shared/util.js";
 import { readCadExport, CAD_MAX_BYTES } from "../shared/cad.js";
 import { makeKeepFile, readKeepFile } from "../shared/keepfile.js";
@@ -13,6 +14,8 @@ let state = null;
 let overview = null;
 let filter = "all";
 let showAll = false;
+// Firefox for Android, found out before the first drawing (see forAndroid below).
+let android = false;
 
 // ------------------------------------------------------------ confirm / notice
 
@@ -78,7 +81,8 @@ function drawStatus() {
   if (!s.access) {
     box.dataset.state = "paused";
     $("#statusTitle").textContent = "Paused: no access to your sites";
-    $("#statusText").textContent = "Firefox is not letting Dustpan see cookies, so nothing is cleaned and the lists below are empty. Site access was switched off in this add-on's permissions (Add-ons and themes, Dustpan, Permissions).";
+    $("#statusText").textContent = "Firefox is not letting Dustpan see cookies, so nothing is cleaned and the lists below are empty. Site access was switched off in this add-on's permissions "
+      + (android ? "(Firefox's menu, Extensions, Manage extensions, Dustpan, Permissions)." : "(Add-ons and themes, Dustpan, Permissions).");
     btn.textContent = "Give access back";
     btn.dataset.action = "access";
   } else if (s.settings.enabled) {
@@ -131,7 +135,7 @@ function pickRow(s) {
   return el("li", { dataset: { site: s.site } }, el("label", {},
     box,
     el("span", { class: "site" }, s.site),
-    s.keep === KEEP_SESSION ? el("span", { class: "tag" }, "until Firefox closes") : null,
+    s.keep === KEEP_SESSION ? el("span", { class: "tag" }, android ? "always on Android" : "until Firefox closes") : null,
     el("span", { class: "muted small-text" }, cookieCount(s.count)),
   ));
 }
@@ -201,10 +205,13 @@ function siteRow(s, now) {
   },
   el("option", { value: "" }, "Not kept"),
   el("option", { value: KEEP_ALWAYS }, "Keep always"),
-  el("option", { value: KEEP_SESSION }, "Keep until Firefox closes"));
+  // Android offers no "until Firefox closes": a site that has it (from an import) is kept always there.
+  !android ? el("option", { value: KEEP_SESSION }, "Keep until Firefox closes")
+    : s.keep === KEEP_SESSION ? el("option", { value: KEEP_SESSION }, "Until Firefox closes: always") : null);
   select.value = s.keep || "";
   let status;
   if (s.open) status = el("span", { class: "tag ok" }, "Open");
+  else if (s.held) status = el("span", { class: "tag warn" }, `${state.settings.enabled ? "Cleaning" : "Preview"} once a tab is open`);
   else if (s.due) status = el("span", { class: "tag warn", dataset: { due: String(s.due) } }, `${state.settings.enabled ? "Cleaning" : "Preview"} ${until(s.due, now)}`);
   else status = el("span", { class: "muted" }, "Not open");
   // With site data switched on there is something to clean even where there are no cookies.
@@ -243,6 +250,8 @@ function drawSites() {
   btn.title = state.sweep.sites.length
     ? `${cookieCount(state.sweep.cookies)} from ${siteCount(state.sweep.sites.length)} that are neither open nor kept. You will be asked first.`
     : "Nothing to clean: every site with cookies is open or kept.";
+  // Without access the status at the top says why.
+  showWhy($("#cleanAllWhy"), btn.disabled && state.access ? btn.title : "");
 }
 
 // ------------------------------------------------------------ the keep list as a file
@@ -392,9 +401,12 @@ function drawPlan(file, plan) {
   if (plan.containers) {
     notes.push("Dustpan's keep list holds in every container, so the sites from Cookie AutoDelete's container lists are kept everywhere.");
   }
-  if (session.length) {
-    notes.push("Kept until Firefox closes: the site stays signed in while Firefox is open and is cleaned about a minute after the next start"
-      + (plan.own ? "." : ", like a greylisted site in Cookie AutoDelete."));
+  // On Android the level needs a word even when its sites are only among those already kept.
+  if (session.length || (android && plan.already.some((a) => a.level === KEEP_SESSION))) {
+    notes.push(android
+      ? "Kept until Firefox closes: on Android the site stays signed in like one kept always, because Android can stop Firefox in the background at any time."
+      : "Kept until Firefox closes: the site stays signed in while Firefox is open and is cleaned about a minute after the next start"
+        + (plan.own ? "." : ", like a greylisted site in Cookie AutoDelete."));
   }
   $("#importNotes").replaceChildren(...notes.map((n) => el("li", {}, n)));
 
@@ -531,6 +543,40 @@ function tick() {
   }
 }
 
+// ------------------------------------------------------------ Firefox for Android
+
+/**
+ * What is different on Android, set once before the first drawing. Android can
+ * stop Firefox in the background at any time, so "until Firefox closes" counts
+ * as always there, is not offered for new sites, and the setting that cleans
+ * what was open when Firefox closed does not apply. There are no containers,
+ * private browsing happens in tabs, and Dustpan only sees the tabs Firefox has
+ * loaded. The desktop text stays as it is in app.html.
+ */
+function forAndroid() {
+  $("#cleanOpenAtQuit").closest(".setting").hidden = true;
+  $(`#addLevel option[value="${KEEP_SESSION}"]`).remove();
+  $("#addLevel").hidden = true;
+  const about = (name) => $(`#about [data-about="${name}"]`);
+  const point = (title, text) => [el("strong", {}, title), ` ${text}`];
+  about("containers").hidden = true;
+  about("private").replaceChildren(...point("Private tabs.", "Dustpan does not run there. Firefox deletes private cookies itself "
+    + "when the last private tab closes. One thing reaches them when site data is cleared: Firefox removes a site's service workers "
+    + "everywhere at once, private tabs included."));
+  about("session").replaceChildren(...point("Kept until Firefox closes.", "Android can stop Firefox in the background at any time, "
+    + "and an add-on can not tell that apart from you closing it. So on Android a site at this level, for example from an imported "
+    + "greylist, stays signed in like one kept always, and new sites can only be kept always."));
+  about("session").before(el("li", { dataset: { about: "unloaded" } }, ...point("Unloaded tabs.", "Dustpan only sees the tabs "
+    + "Firefox has loaded. Android can unload tabs in the background, and to an add-on that looks like closing them. While no tab "
+    + "is loaded at all, nothing is cleaned. Once a tab is loaded again, a site whose tabs are still unloaded is cleaned like a "
+    + "closed one. Keep the sites you want to stay signed in to.")));
+  about("unloaded").after(el("li", { dataset: { about: "restore" } }, ...point("Restore.", `It works for ${RESTORE_MINUTES} `
+    + "minutes after a clean while Firefox keeps running. Android can stop Firefox in the background, and then what was cleaned "
+    + "before can no longer be restored.")));
+  $("#neverTouched").replaceChildren(...point("What it never touches.", "A site that is open in a tab Firefox has loaded, and any "
+    + "site on your keep list. Android can unload the tabs you are not looking at, so keep the sites you want to stay signed in to."));
+}
+
 // ------------------------------------------------------------ wiring
 
 $("#statusBtn").addEventListener("click", async () => {
@@ -641,6 +687,8 @@ wireSupportLinks();
 renderMoreAddons(document.getElementById("moreAddons")).catch(() => {});
 
 (async () => {
+  android = await onAndroid();
+  if (android) forAndroid();
   await refresh();
   if (location.hash === "#setup") openSetup();
   const later = debounce(refresh, 200);

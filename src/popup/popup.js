@@ -1,7 +1,9 @@
 import { wireSupportLinks, maybeShowMilestone } from "../shared/support.js";
 import { graceLabel, KEEP_ALWAYS, KEEP_SESSION } from "../shared/config.js";
+import { onAndroid } from "../shared/platform.js";
 import {
   $, el, send, cookieCount, siteCount, until, debounce, logItem, requestAccess, cleanedText, restoredText, cleanQuestion, sweepQuestion,
+  showWhy,
 } from "../shared/util.js";
 
 const RECENT = 5;
@@ -10,6 +12,9 @@ const params = new URLSearchParams(location.search);
 let tabId = params.has("tab") ? Number(params.get("tab")) : null;
 const inTab = params.has("tab");
 let state = null;
+// Firefox for Android, found out before the first drawing. Android can stop Firefox in the
+// background at any time, so "until Firefox closes" counts as always there and is not offered.
+let android = false;
 
 function openApp(hash = "") {
   browser.tabs.create({ url: browser.runtime.getURL("app/app.html") + hash });
@@ -106,6 +111,7 @@ function drawSite(s) {
     $("#siteCount").textContent = "";
     $("#siteState").textContent = "This page is not a website, so it has no cookies to clean.";
     $("#siteActions").hidden = true;
+    showWhy($("#cleanSiteWhy"), "");
     return;
   }
   $("#siteActions").hidden = false;
@@ -114,6 +120,7 @@ function drawSite(s) {
   const grace = graceLabel(s.settings.graceSec);
   let text;
   if (tab.keep === KEEP_ALWAYS) text = "On your keep list. Dustpan never cleans it.";
+  else if (tab.keep === KEEP_SESSION && android) text = "Kept until Firefox closes, which counts as always on Android. Dustpan never cleans it.";
   else if (tab.keep === KEEP_SESSION) text = "Kept until Firefox closes. It is cleaned the next time Firefox starts.";
   else if (!s.access) text = "Dustpan can not see this site's cookies right now.";
   else if (s.settings.enabled && s.settings.siteData) text = `Its cookies and its site data will be deleted ${grace} after you close its last tab.`;
@@ -121,7 +128,7 @@ function drawSite(s) {
   else text = `Would be cleaned ${grace} after you close its last tab, if automatic cleaning were on.`;
   $("#siteState").textContent = text;
   $("#keepAlways").hidden = tab.keep === KEEP_ALWAYS;
-  $("#keepSession").hidden = tab.keep === KEEP_SESSION;
+  $("#keepSession").hidden = tab.keep === KEEP_SESSION || android;
   $("#unkeep").hidden = !tab.keep;
   const clean = $("#cleanSite");
   clean.hidden = !!tab.keep;
@@ -129,6 +136,8 @@ function drawSite(s) {
   clean.disabled = !s.access || (!tab.count && !s.settings.siteData);
   clean.title = s.settings.siteData ? "Delete this site's cookies and site data now. You will be asked first."
     : tab.count ? "Delete this site's cookies now. You will be asked first." : "This site has no cookies.";
+  // Without access the status above says why.
+  showWhy($("#cleanSiteWhy"), clean.disabled && !clean.hidden && s.access ? clean.title : "");
 }
 
 function drawPending(s) {
@@ -136,9 +145,9 @@ function drawPending(s) {
   $("#pendingBox").hidden = !s.pending.length;
   const anyReal = s.pending.some((p) => !p.preview);
   $("#pendingTitle").textContent = anyReal ? "Waiting to be cleaned" : "Would be cleaned (preview)";
-  list.replaceChildren(...s.pending.slice(0, 6).map((p) => el("li", { dataset: { site: p.site, due: String(p.due), preview: p.preview ? "1" : "0" } },
+  list.replaceChildren(...s.pending.slice(0, 6).map((p) => el("li", { dataset: { site: p.site, due: String(p.due), preview: p.preview ? "1" : "0", held: p.held ? "1" : "0" } },
     el("span", { class: "site" }, p.site),
-    el("span", { class: "when" }, until(p.due, Date.now())),
+    el("span", { class: "when" }, when(p.held, p.due, Date.now())),
     el("button", {
       class: "btn small", type: "button", dataset: { act: "keep" }, title: "Put this site on your keep list",
       onclick: async () => {
@@ -169,6 +178,7 @@ function drawFooter(s) {
   btn.title = s.sweep.sites.length
     ? `${cookieCount(s.sweep.cookies)} from ${siteCount(s.sweep.sites.length)} that are neither open nor kept. You will be asked first.`
     : "Nothing to clean: every site with cookies is open or kept.";
+  showWhy($("#cleanAllWhy"), btn.disabled && s.access ? btn.title : "");
 }
 
 function draw(s) {
@@ -187,8 +197,13 @@ async function refresh() {
 function tick() {
   const now = Date.now();
   for (const li of document.querySelectorAll("#pendingList li")) {
-    $(".when", li).textContent = until(Number(li.dataset.due), now);
+    $(".when", li).textContent = when(li.dataset.held === "1", Number(li.dataset.due), now);
   }
+}
+
+/** Firefox for Android holds what is due while no tab is loaded at all: its wait starts once one is. */
+function when(held, due, now) {
+  return held ? "once a tab is open" : until(due, now);
 }
 
 // ------------------------------------------------------------ actions
@@ -251,6 +266,9 @@ $("#openApp").addEventListener("click", (e) => {
 wireSupportLinks();
 
 (async () => {
+  android = await onAndroid();
+  // Firefox for Android shows the popup full screen: it may fill the width there (popup.css).
+  document.documentElement.classList.toggle("android", android);
   if (tabId == null) {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     tabId = tab ? tab.id : null;
